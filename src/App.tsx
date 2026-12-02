@@ -1,6 +1,7 @@
 import {
   Activity,
   BrainCircuit,
+  ClipboardCheck,
   Crosshair,
   GitCompareArrows,
   ListChecks,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ForwardLedgerView } from './components/ForwardLedgerView';
 import { HeroSynergyView } from './components/HeroSynergyView';
 import { LiveMarketsView } from './components/LiveMarketsView';
 import {
@@ -33,6 +35,7 @@ import {
 import { DEFAULT_HYPERPARAMS, DotaMatchNeuralNet } from './ml/neuralNet';
 import {
   fetchBootstrapData,
+  fetchForwardLedger,
   fetchLiveProMatches,
   fetchPolymarketArchiveIndex,
   fetchPolymarketDota2Events,
@@ -53,7 +56,14 @@ import type {
   TrainingSample,
 } from './types/dota';
 
-type WorkspaceTab = 'predictor' | 'live-markets' | 'backtest' | 'neural-net' | 'synergy' | 'matches';
+type WorkspaceTab =
+  | 'predictor'
+  | 'live-markets'
+  | 'forward-ledger'
+  | 'backtest'
+  | 'neural-net'
+  | 'synergy'
+  | 'matches';
 
 const NAV_ITEMS: Array<{
   id: WorkspaceTab;
@@ -62,6 +72,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'predictor', label: 'Match Predictor', icon: Crosshair },
   { id: 'live-markets', label: 'Live & Odds', icon: Radio },
+  { id: 'forward-ledger', label: 'Forward Ledger', icon: ClipboardCheck },
   { id: 'backtest', label: 'Bankroll Backtest', icon: TrendingUp },
   { id: 'neural-net', label: 'Ensemble Lab', icon: BrainCircuit },
   { id: 'synergy', label: 'Hero Synergy', icon: GitCompareArrows },
@@ -106,6 +117,10 @@ export default function App() {
   const [inspectedMatch, setInspectedMatch] = useState<ProMatchRecord | null>(null);
   const [pendingLiveLoad, setPendingLiveLoad] = useState<PendingLiveLoad | null>(null);
   const [pendingPolymarketLoad, setPendingPolymarketLoad] = useState<PendingPolymarketLoad | null>(null);
+  const [forwardSummary, setForwardSummary] = useState<{ pending: number; total: number }>({
+    pending: 0,
+    total: 0,
+  });
 
   // Only show live matches that have an active Polymarket market
   const polymarketLiveMatches = useMemo(() => {
@@ -325,6 +340,16 @@ export default function App() {
   useEffect(() => {
     syncLiveAndOdds(false, true);
     syncPolymarketArchiveIndex(false);
+    fetchForwardLedger()
+      .then((res) => {
+        setForwardSummary({
+          pending: res.stats.pendingCount,
+          total: res.stats.totalCaptured,
+        });
+      })
+      .catch(() => {
+        // ignore initial ledger poll failure
+      });
   }, [syncLiveAndOdds, syncPolymarketArchiveIndex]);
 
   useEffect(() => {
@@ -399,6 +424,13 @@ export default function App() {
                 {item.id === 'live-markets' && polymarketLiveMatches.length > 0 && (
                   <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-400">
                     {polymarketLiveMatches.length} live
+                  </span>
+                )}
+                {item.id === 'forward-ledger' && forwardSummary.total > 0 && (
+                  <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                    {forwardSummary.pending > 0
+                      ? `${forwardSummary.pending} open`
+                      : `${forwardSummary.total}`}
                   </span>
                 )}
               </button>
@@ -500,6 +532,13 @@ export default function App() {
                     {item.id === 'live-markets' && polymarketLiveMatches.length > 0 && (
                       <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-400">
                         {polymarketLiveMatches.length} live
+                      </span>
+                    )}
+                    {item.id === 'forward-ledger' && forwardSummary.total > 0 && (
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                        {forwardSummary.pending > 0
+                          ? `${forwardSummary.pending} open`
+                          : `${forwardSummary.total}`}
                       </span>
                     )}
                   </button>
@@ -631,6 +670,13 @@ export default function App() {
                   lastLiveSync={lastLiveSync}
                   onLoadLiveMatch={handleLoadLiveMatch}
                   onLoadPolymarketMatch={handleLoadPolymarketMatch}
+                />
+              )}
+
+              {activeTab === 'forward-ledger' && (
+                <ForwardLedgerView
+                  heroes={heroes}
+                  onLedgerSummaryChange={setForwardSummary}
                 />
               )}
 

@@ -3,6 +3,14 @@ import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
+import { ForwardLedgerWorker } from './src/server/forwardWorker';
+import type {
+  HeroStat,
+  LiveOpenDotaMatch,
+  PolymarketEvent,
+  ProMatchRecord,
+  ProTeam,
+} from './src/types/dota';
 
 dotenv.config();
 
@@ -438,129 +446,130 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  const buildBootstrapCoreData = async (
+    limit: number,
+    forceRefresh = false
+  ): Promise<{
+    heroes: HeroStat[];
+    teams: ProTeam[];
+    proPlayerNames: Record<number, string>;
+    matches: ProMatchRecord[];
+  }> => {
+    const [rawHeroes, rawTeams, proPlayerNames, patchTable] = await Promise.all([
+      fetchOpenDota<Array<Record<string, unknown>>>('/heroStats', {}, 60 * 60 * 1000),
+      fetchOpenDota<Array<Record<string, unknown>>>('/teams', {}, 30 * 60 * 1000),
+      fetchProPlayerMap(),
+      fetchPatchTable(),
+    ]);
+
+    const matches = await fetchTrainingMatches(limit, proPlayerNames, forceRefresh, patchTable);
+
+    const heroes: HeroStat[] = (Array.isArray(rawHeroes) ? rawHeroes : [])
+      .filter((h) => typeof h.id === 'number' && typeof h.localized_name === 'string')
+      .map((h) => ({
+        id: Number(h.id),
+        name: String(h.name || ''),
+        localized_name: String(h.localized_name),
+        primary_attr: (['str', 'agi', 'int', 'all'].includes(String(h.primary_attr))
+          ? String(h.primary_attr)
+          : 'all') as 'str' | 'agi' | 'int' | 'all',
+        attack_type: (h.attack_type === 'Melee' ? 'Melee' : 'Ranged') as 'Melee' | 'Ranged',
+        roles: Array.isArray(h.roles) ? h.roles.map(String) : [],
+        img: sanitizeImageUrl(h.img) || '',
+        icon: sanitizeImageUrl(h.icon) || '',
+        pro_pick: Number(h.pro_pick) || 0,
+        pro_win: Number(h.pro_win) || 0,
+        pro_ban: Number(h.pro_ban) || 0,
+        immortal_pick: Number(h['8_pick']) || 0,
+        immortal_win: Number(h['8_win']) || 0,
+      }))
+      .sort((a, b) => a.localized_name.localeCompare(b.localized_name));
+
+    const recentTeamIds = new Set<number>();
+    for (const m of matches) {
+      recentTeamIds.add(m.radiant_team_id);
+      recentTeamIds.add(m.dire_team_id);
+    }
+
+    const teamMap = new Map<number, ProTeam>();
+    const validRawTeams = (Array.isArray(rawTeams) ? rawTeams : []).filter(
+      (t) => typeof t.team_id === 'number' && typeof t.name === 'string' && t.name.trim().length > 0
+    );
+
+    for (const t of validRawTeams) {
+      const teamId = Number(t.team_id);
+      const include = teamMap.size < 200 || recentTeamIds.has(teamId);
+      if (!include) continue;
+      teamMap.set(teamId, {
+        team_id: teamId,
+        rating: Number(t.rating) || 1000,
+        wins: Number(t.wins) || 0,
+        losses: Number(t.losses) || 0,
+        last_match_time: Number(t.last_match_time) || 0,
+        name: String(t.name).trim(),
+        tag: String(t.tag || '').trim(),
+        logo_url: sanitizeImageUrl(t.logo_url),
+      });
+    }
+
+    for (const m of matches) {
+      if (!teamMap.has(m.radiant_team_id)) {
+        teamMap.set(m.radiant_team_id, {
+          team_id: m.radiant_team_id,
+          rating: 1150,
+          wins: 0,
+          losses: 0,
+          last_match_time: m.start_time,
+          name: m.radiant_name,
+          tag: m.radiant_name.slice(0, 5).toUpperCase(),
+          logo_url: null,
+        });
+      }
+      if (!teamMap.has(m.dire_team_id)) {
+        teamMap.set(m.dire_team_id, {
+          team_id: m.dire_team_id,
+          rating: 1150,
+          wins: 0,
+          losses: 0,
+          last_match_time: m.start_time,
+          name: m.dire_name,
+          tag: m.dire_name.slice(0, 5).toUpperCase(),
+          logo_url: null,
+        });
+      }
+    }
+
+    const teams = Array.from(teamMap.values()).sort((a, b) => {
+      const aRecent = recentTeamIds.has(a.team_id) ? 1 : 0;
+      const bRecent = recentTeamIds.has(b.team_id) ? 1 : 0;
+      if (bRecent !== aRecent) return bRecent - aRecent;
+      return b.rating - a.rating;
+    });
+
+    const relevantPlayerNames: Record<number, string> = {};
+    for (const m of matches) {
+      for (const p of m.players) {
+        if (p.account_id && proPlayerNames[p.account_id]) {
+          relevantPlayerNames[p.account_id] = proPlayerNames[p.account_id];
+        }
+      }
+    }
+
+    return {
+      heroes,
+      teams,
+      proPlayerNames: relevantPlayerNames,
+      matches,
+    };
+  };
+
   // 1. Bootstrap endpoint: heroes, active pro teams, pro player names, and training matches
   app.get('/api/opendota/bootstrap', async (req: Request, res: Response) => {
     try {
       const limit = parsePositiveInt(req.query.limit ?? '1000', 100, 1200) ?? 1000;
-
-      const [rawHeroes, rawTeams, proPlayerNames, patchTable] = await Promise.all([
-        fetchOpenDota<Array<Record<string, unknown>>>('/heroStats', {}, 60 * 60 * 1000),
-        fetchOpenDota<Array<Record<string, unknown>>>('/teams', {}, 30 * 60 * 1000),
-        fetchProPlayerMap(),
-        fetchPatchTable(),
-      ]);
-
-      const matches = await fetchTrainingMatches(limit, proPlayerNames, false, patchTable);
-
-      const heroes = (Array.isArray(rawHeroes) ? rawHeroes : [])
-        .filter((h) => typeof h.id === 'number' && typeof h.localized_name === 'string')
-        .map((h) => ({
-          id: Number(h.id),
-          name: String(h.name || ''),
-          localized_name: String(h.localized_name),
-          primary_attr: (['str', 'agi', 'int', 'all'].includes(String(h.primary_attr))
-            ? String(h.primary_attr)
-            : 'all') as 'str' | 'agi' | 'int' | 'all',
-          attack_type: h.attack_type === 'Melee' ? 'Melee' : 'Ranged',
-          roles: Array.isArray(h.roles) ? h.roles.map(String) : [],
-          img: sanitizeImageUrl(h.img) || '',
-          icon: sanitizeImageUrl(h.icon) || '',
-          pro_pick: Number(h.pro_pick) || 0,
-          pro_win: Number(h.pro_win) || 0,
-          pro_ban: Number(h.pro_ban) || 0,
-          immortal_pick: Number(h['8_pick']) || 0,
-          immortal_win: Number(h['8_win']) || 0,
-        }))
-        .sort((a, b) => a.localized_name.localeCompare(b.localized_name));
-
-      // Keep top 250 active pro teams plus any teams present in recent matches
-      const recentTeamIds = new Set<number>();
-      for (const m of matches) {
-        recentTeamIds.add(m.radiant_team_id);
-        recentTeamIds.add(m.dire_team_id);
-      }
-
-      const teamMap = new Map<number, {
-        team_id: number;
-        rating: number;
-        wins: number;
-        losses: number;
-        last_match_time: number;
-        name: string;
-        tag: string;
-        logo_url: string | null;
-      }>();
-
-      const validRawTeams = (Array.isArray(rawTeams) ? rawTeams : []).filter(
-        (t) => typeof t.team_id === 'number' && typeof t.name === 'string' && t.name.trim().length > 0
-      );
-
-      for (const t of validRawTeams) {
-        const teamId = Number(t.team_id);
-        const include = teamMap.size < 200 || recentTeamIds.has(teamId);
-        if (!include) continue;
-        teamMap.set(teamId, {
-          team_id: teamId,
-          rating: Number(t.rating) || 1000,
-          wins: Number(t.wins) || 0,
-          losses: Number(t.losses) || 0,
-          last_match_time: Number(t.last_match_time) || 0,
-          name: String(t.name).trim(),
-          tag: String(t.tag || '').trim(),
-          logo_url: sanitizeImageUrl(t.logo_url),
-        });
-      }
-
-      // Ensure teams seen in recent matches are always selectable
-      for (const m of matches) {
-        if (!teamMap.has(m.radiant_team_id)) {
-          teamMap.set(m.radiant_team_id, {
-            team_id: m.radiant_team_id,
-            rating: 1150,
-            wins: 0,
-            losses: 0,
-            last_match_time: m.start_time,
-            name: m.radiant_name,
-            tag: m.radiant_name.slice(0, 5).toUpperCase(),
-            logo_url: null,
-          });
-        }
-        if (!teamMap.has(m.dire_team_id)) {
-          teamMap.set(m.dire_team_id, {
-            team_id: m.dire_team_id,
-            rating: 1150,
-            wins: 0,
-            losses: 0,
-            last_match_time: m.start_time,
-            name: m.dire_name,
-            tag: m.dire_name.slice(0, 5).toUpperCase(),
-            logo_url: null,
-          });
-        }
-      }
-
-      const teams = Array.from(teamMap.values()).sort((a, b) => {
-        const aRecent = recentTeamIds.has(a.team_id) ? 1 : 0;
-        const bRecent = recentTeamIds.has(b.team_id) ? 1 : 0;
-        if (bRecent !== aRecent) return bRecent - aRecent;
-        return b.rating - a.rating;
-      });
-
-      // Only send player names actually referenced in matches or top roster pool to keep payload light
-      const relevantPlayerNames: Record<number, string> = {};
-      for (const m of matches) {
-        for (const p of m.players) {
-          if (p.account_id && proPlayerNames[p.account_id]) {
-            relevantPlayerNames[p.account_id] = proPlayerNames[p.account_id];
-          }
-        }
-      }
-
+      const core = await buildBootstrapCoreData(limit, false);
       res.json({
-        heroes,
-        teams,
-        proPlayerNames: relevantPlayerNames,
-        matches,
+        ...core,
         fetchedAt: Date.now(),
         source: 'OpenDota Live API',
       });
@@ -1085,6 +1094,62 @@ async function startServer() {
     res.json({ matchups: matchupsByHero, rateLimited });
   });
 
+  const lookupOpenDotaMatchById = async (matchId: number): Promise<ProMatchRecord | null> => {
+    const raw = await fetchOpenDota<Record<string, unknown>>(`/matches/${matchId}`, {}, 30 * 60 * 1000);
+    if (!raw || !raw.match_id) return null;
+
+    const playersArr = Array.isArray(raw.players) ? (raw.players as Array<Record<string, unknown>>) : [];
+    const players = playersArr.map((p) => ({
+      account_id: typeof p.account_id === 'number' ? p.account_id : null,
+      hero_id: Number(p.hero_id) || 0,
+      player_slot: Number(p.player_slot) || 0,
+      kills: Number(p.kills) || 0,
+      deaths: Number(p.deaths) || 0,
+      assists: Number(p.assists) || 0,
+      gold_per_min: Number(p.gold_per_min) || 0,
+      xp_per_min: Number(p.xp_per_min) || 0,
+      name: String(p.name || p.personaname || '').trim() || undefined,
+    }));
+
+    const radiantTeamObj = raw.radiant_team as Record<string, unknown> | undefined;
+    const direTeamObj = raw.dire_team as Record<string, unknown> | undefined;
+    const leagueObj = raw.league as Record<string, unknown> | undefined;
+
+    const rawPicksBans = Array.isArray(raw.picks_bans)
+      ? (raw.picks_bans as Array<Record<string, unknown>>)
+          .filter((pb) => pb && Number(pb.hero_id) > 0)
+          .map((pb) => ({
+            is_pick: Boolean(pb.is_pick),
+            hero_id: Number(pb.hero_id),
+            team: Number(pb.team) === 1 ? 1 : 0,
+            order: Number(pb.order) || 0,
+          }))
+          .sort((a, b) => a.order - b.order)
+      : undefined;
+
+    const patchTable = await fetchPatchTable();
+    const matchStartTime = Number(raw.start_time) || 0;
+    const resolvedPatch = resolvePatchForTimestamp(matchStartTime, patchTable);
+
+    return {
+      match_id: Number(raw.match_id),
+      start_time: matchStartTime,
+      duration: Number(raw.duration) || 0,
+      radiant_win: Boolean(raw.radiant_win),
+      radiant_team_id: Number(raw.radiant_team_id || radiantTeamObj?.team_id || 0),
+      dire_team_id: Number(raw.dire_team_id || direTeamObj?.team_id || 0),
+      radiant_name: String(raw.radiant_name || radiantTeamObj?.name || 'Radiant'),
+      dire_name: String(raw.dire_name || direTeamObj?.name || 'Dire'),
+      league_name: String(leagueObj?.name || 'OpenDota Match'),
+      patch: typeof raw.patch === 'number' ? raw.patch : resolvedPatch.id,
+      patch_name: resolvedPatch.name,
+      radiant_heroes: players.filter((p) => p.player_slot < 128).map((p) => p.hero_id),
+      dire_heroes: players.filter((p) => p.player_slot >= 128).map((p) => p.hero_id),
+      picks_bans: rawPicksBans,
+      players,
+    };
+  };
+
   // 7. Lookup any OpenDota Match ID directly
   app.get('/api/opendota/match/:matchId', async (req: Request, res: Response) => {
     const matchId = parsePositiveInt(req.params.matchId, 1, 99_999_999_999);
@@ -1094,62 +1159,12 @@ async function startServer() {
     }
 
     try {
-      const raw = await fetchOpenDota<Record<string, unknown>>(`/matches/${matchId}`, {}, 30 * 60 * 1000);
-      if (!raw || !raw.match_id) {
+      const match = await lookupOpenDotaMatchById(matchId);
+      if (!match) {
         res.status(404).json({ error: 'Match not found on OpenDota.' });
         return;
       }
-
-      const playersArr = Array.isArray(raw.players) ? (raw.players as Array<Record<string, unknown>>) : [];
-      const players = playersArr.map((p) => ({
-        account_id: typeof p.account_id === 'number' ? p.account_id : null,
-        hero_id: Number(p.hero_id) || 0,
-        player_slot: Number(p.player_slot) || 0,
-        kills: Number(p.kills) || 0,
-        deaths: Number(p.deaths) || 0,
-        assists: Number(p.assists) || 0,
-        gold_per_min: Number(p.gold_per_min) || 0,
-        xp_per_min: Number(p.xp_per_min) || 0,
-        name: String(p.name || p.personaname || '').trim() || undefined,
-      }));
-
-      const radiantTeamObj = raw.radiant_team as Record<string, unknown> | undefined;
-      const direTeamObj = raw.dire_team as Record<string, unknown> | undefined;
-      const leagueObj = raw.league as Record<string, unknown> | undefined;
-
-      const rawPicksBans = Array.isArray(raw.picks_bans)
-        ? (raw.picks_bans as Array<Record<string, unknown>>)
-            .filter((pb) => pb && Number(pb.hero_id) > 0)
-            .map((pb) => ({
-              is_pick: Boolean(pb.is_pick),
-              hero_id: Number(pb.hero_id),
-              team: Number(pb.team) === 1 ? 1 : 0,
-              order: Number(pb.order) || 0,
-            }))
-            .sort((a, b) => a.order - b.order)
-        : undefined;
-
-      const patchTable = await fetchPatchTable();
-      const matchStartTime = Number(raw.start_time) || 0;
-      const resolvedPatch = resolvePatchForTimestamp(matchStartTime, patchTable);
-
-      res.json({
-        match_id: Number(raw.match_id),
-        start_time: matchStartTime,
-        duration: Number(raw.duration) || 0,
-        radiant_win: Boolean(raw.radiant_win),
-        radiant_team_id: Number(raw.radiant_team_id || radiantTeamObj?.team_id || 0),
-        dire_team_id: Number(raw.dire_team_id || direTeamObj?.team_id || 0),
-        radiant_name: String(raw.radiant_name || radiantTeamObj?.name || 'Radiant'),
-        dire_name: String(raw.dire_name || direTeamObj?.name || 'Dire'),
-        league_name: String(leagueObj?.name || 'OpenDota Match'),
-        patch: typeof raw.patch === 'number' ? raw.patch : resolvedPatch.id,
-        patch_name: resolvedPatch.name,
-        radiant_heroes: players.filter((p) => p.player_slot < 128).map((p) => p.hero_id),
-        dire_heroes: players.filter((p) => p.player_slot >= 128).map((p) => p.hero_id),
-        picks_bans: rawPicksBans,
-        players,
-      });
+      res.json(match);
     } catch (err) {
       console.error(`Match lookup error (${matchId}):`, err instanceof Error ? err.message : err);
       res.status(502).json({ error: 'Unable to load match from OpenDota.' });
@@ -1462,225 +1477,224 @@ async function startServer() {
     }
   };
 
+  const getMergedLiveMatches = async (forceRefresh: boolean): Promise<LiveOpenDotaMatch[]> => {
+    // Build fast team-name -> OpenDota team_id lookup from cached /teams
+    const cachedTeams = await fetchOpenDota<Array<Record<string, unknown>>>(
+      '/teams',
+      {},
+      60 * 60 * 1000
+    ).catch(() => [] as Array<Record<string, unknown>>);
+    const teamNameToId = new Map<string, number>();
+    for (const t of Array.isArray(cachedTeams) ? cachedTeams.slice(0, 600) : []) {
+      const id = Number(t.team_id) || 0;
+      const name = String(t.name || '').trim();
+      const tag = String(t.tag || '').trim();
+      if (!id || !name) continue;
+      if (!teamNameToId.has(name.toLowerCase())) teamNameToId.set(name.toLowerCase(), id);
+      const norm = normalizeTeamKey(name);
+      if (norm && !teamNameToId.has(norm)) teamNameToId.set(norm, id);
+      if (tag && !teamNameToId.has(tag.toLowerCase())) teamNameToId.set(tag.toLowerCase(), id);
+    }
+
+    const [hawkMatches, rawOd, recentPro] = await Promise.all([
+      fetchHawkLiveMatches(forceRefresh, teamNameToId),
+      fetchOpenDota<Array<Record<string, unknown>>>(
+        '/live',
+        {},
+        15 * 1000,
+        forceRefresh
+      ).catch(() => [] as Array<Record<string, unknown>>),
+      fetchOpenDota<Array<Record<string, unknown>>>(
+        '/proMatches',
+        {},
+        60 * 1000,
+        forceRefresh
+      ).catch(() => [] as Array<Record<string, unknown>>),
+    ]);
+
+    const finishedIds = new Set<string>(
+      (Array.isArray(recentPro) ? recentPro : [])
+        .slice(0, 60)
+        .map((m) => String(m.match_id || ''))
+        .filter(Boolean)
+    );
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const odMapped = (Array.isArray(rawOd) ? rawOd : [])
+      .filter((g) => {
+        const matchIdStr = String(g.match_id || '');
+        if (matchIdStr && finishedIds.has(matchIdStr)) return false;
+        const lastUpdate = Number(g.last_update_time) || 0;
+        if (lastUpdate > 0 && nowSec - lastUpdate > 300) return false;
+        const leagueId = Number(g.league_id) || 0;
+        const rTeam = Number(g.team_id_radiant) || 0;
+        const dTeam = Number(g.team_id_dire) || 0;
+        return leagueId > 0 || (rTeam > 0 && dTeam > 0);
+      })
+      .map((g) => {
+        const rawPlayers = Array.isArray(g.players)
+          ? (g.players as Array<Record<string, unknown>>)
+          : [];
+        const players = rawPlayers
+          .map((p, idx) => ({
+            account_id: typeof p.account_id === 'number' ? p.account_id : null,
+            hero_id: Number(p.hero_id) || 0,
+            team: Number(p.team) === 1 ? 1 : 0,
+            team_slot: Number(p.team_slot) || idx + 1,
+            name: String(p.name || (p.account_id ? `Player #${p.account_id}` : `Player ${idx + 1}`)).trim(),
+          }))
+          .sort((a, b) => (a.team !== b.team ? a.team - b.team : a.team_slot - b.team_slot))
+          .map(({ team_slot: _slot, ...rest }) => rest);
+
+        return {
+          match_id: String(g.match_id || ''),
+          league_id: Number(g.league_id) || 0,
+          radiant_team_id: Number(g.team_id_radiant) || 0,
+          dire_team_id: Number(g.team_id_dire) || 0,
+          radiant_name: String(g.team_name_radiant || 'Radiant').trim(),
+          dire_name: String(g.team_name_dire || 'Dire').trim(),
+          radiant_score: Number(g.radiant_score) || 0,
+          dire_score: Number(g.dire_score) || 0,
+          radiant_lead: Number(g.radiant_lead) || 0,
+          game_time: Number(g.game_time) || 0,
+          spectators: Number(g.spectators) || 0,
+          average_mmr: Number(g.average_mmr) || 0,
+          players,
+          source: 'OpenDota' as const,
+          map_number: undefined as number | undefined,
+          league_name: undefined as string | undefined,
+          best_of: undefined as number | undefined,
+          series_score: undefined as string | undefined,
+        };
+      });
+
+    type MergedLive = (typeof odMapped)[number] | (typeof hawkMatches)[number];
+    const allLive: MergedLive[] = [...hawkMatches, ...odMapped];
+
+    const isSameLiveMatch = (a: MergedLive, b: MergedLive): boolean => {
+      if (a.match_id && b.match_id && a.match_id === b.match_id) return true;
+
+      const aNamed =
+        a.radiant_name && a.dire_name && a.radiant_name !== 'Radiant' && a.dire_name !== 'Dire';
+      const bNamed =
+        b.radiant_name && b.dire_name && b.radiant_name !== 'Radiant' && b.dire_name !== 'Dire';
+
+      if (aNamed && bNamed) {
+        const direct =
+          teamNamesMatchServer(a.radiant_name, b.radiant_name) &&
+          teamNamesMatchServer(a.dire_name, b.dire_name);
+        const swapped =
+          teamNamesMatchServer(a.radiant_name, b.dire_name) &&
+          teamNamesMatchServer(a.dire_name, b.radiant_name);
+        if (direct || swapped) return true;
+      }
+
+      if (
+        a.radiant_team_id > 0 &&
+        a.dire_team_id > 0 &&
+        b.radiant_team_id > 0 &&
+        b.dire_team_id > 0
+      ) {
+        const aPair = [a.radiant_team_id, a.dire_team_id].sort((x, y) => x - y);
+        const bPair = [b.radiant_team_id, b.dire_team_id].sort((x, y) => x - y);
+        if (aPair[0] === bPair[0] && aPair[1] === bPair[1]) return true;
+      }
+
+      const aHeroes = new Set(a.players.map((p) => p.hero_id).filter((h) => h > 0));
+      const bHeroes = new Set(b.players.map((p) => p.hero_id).filter((h) => h > 0));
+      if (aHeroes.size >= 6 && bHeroes.size >= 6) {
+        let overlap = 0;
+        for (const h of aHeroes) {
+          if (bHeroes.has(h)) overlap++;
+        }
+        if (overlap >= 7) return true;
+      }
+
+      return false;
+    };
+
+    const mergePlayersAccountIds = (
+      primary: MergedLive['players'],
+      secondary: MergedLive['players']
+    ): MergedLive['players'] => {
+      if (secondary.length === 0) return primary;
+      const byHero = new Map<number, { account_id: number | null; name: string }>();
+      for (const p of secondary) {
+        if (p.hero_id > 0 && p.account_id) {
+          byHero.set(p.hero_id, { account_id: p.account_id, name: p.name });
+        }
+      }
+      return primary.map((p) => {
+        if (p.account_id) return p;
+        const hit = p.hero_id > 0 ? byHero.get(p.hero_id) : undefined;
+        return hit ? { ...p, account_id: hit.account_id } : p;
+      });
+    };
+
+    const dedupedList: MergedLive[] = [];
+    for (const m of allLive) {
+      const matchIdx = dedupedList.findIndex((ex) => isSameLiveMatch(ex, m));
+      if (matchIdx === -1) {
+        dedupedList.push(m);
+        continue;
+      }
+
+      const existing = dedupedList[matchIdx];
+      const curHeroes = m.players.filter((p) => p.hero_id > 0).length;
+      const prevHeroes = existing.players.filter((p) => p.hero_id > 0).length;
+
+      if (existing.source === 'Hawk.live' && m.source === 'OpenDota') {
+        if (curHeroes > prevHeroes) {
+          dedupedList[matchIdx] = {
+            ...m,
+            map_number: existing.map_number,
+            league_name: existing.league_name,
+            best_of: existing.best_of,
+            series_score: existing.series_score,
+          };
+        } else {
+          const sameOrientation =
+            teamNamesMatchServer(existing.radiant_name, m.radiant_name) ||
+            teamNamesMatchServer(existing.dire_name, m.dire_name);
+          dedupedList[matchIdx] = {
+            ...existing,
+            league_id: existing.league_id || m.league_id,
+            radiant_team_id:
+              existing.radiant_team_id || (sameOrientation ? m.radiant_team_id : m.dire_team_id),
+            dire_team_id:
+              existing.dire_team_id || (sameOrientation ? m.dire_team_id : m.radiant_team_id),
+            spectators: Math.max(existing.spectators, m.spectators),
+            players: mergePlayersAccountIds(existing.players, m.players),
+          };
+        }
+      } else {
+        const curId = Number(m.match_id) || 0;
+        const prevId = Number(existing.match_id) || 0;
+        if (curId > prevId || (curId === prevId && m.game_time < existing.game_time)) {
+          dedupedList[matchIdx] = m;
+        }
+      }
+    }
+
+    return dedupedList.sort((a, b) => {
+      const aNamed = a.radiant_name !== 'Radiant' && a.dire_name !== 'Dire' ? 1 : 0;
+      const bNamed = b.radiant_name !== 'Radiant' && b.dire_name !== 'Dire' ? 1 : 0;
+      if (aNamed !== bNamed) return bNamed - aNamed;
+      const aLeague = a.league_id > 0 || a.source === 'Hawk.live' ? 1 : 0;
+      const bLeague = b.league_id > 0 || b.source === 'Hawk.live' ? 1 : 0;
+      if (aLeague !== bLeague) return bLeague - aLeague;
+      const aDraft = a.game_time <= 60 ? 1 : 0;
+      const bDraft = b.game_time <= 60 ? 1 : 0;
+      if (aDraft !== bDraft) return bDraft - aDraft;
+      if (a.source !== b.source) return a.source === 'Hawk.live' ? -1 : 1;
+      return b.spectators - a.spectators;
+    });
+  };
+
   app.get('/api/opendota/live', async (req: Request, res: Response) => {
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     try {
-      // Build fast team-name -> OpenDota team_id lookup from cached /teams
-      const cachedTeams = await fetchOpenDota<Array<Record<string, unknown>>>(
-        '/teams',
-        {},
-        60 * 60 * 1000
-      ).catch(() => [] as Array<Record<string, unknown>>);
-      const teamNameToId = new Map<string, number>();
-      for (const t of Array.isArray(cachedTeams) ? cachedTeams.slice(0, 600) : []) {
-        const id = Number(t.team_id) || 0;
-        const name = String(t.name || '').trim();
-        const tag = String(t.tag || '').trim();
-        if (!id || !name) continue;
-        if (!teamNameToId.has(name.toLowerCase())) teamNameToId.set(name.toLowerCase(), id);
-        const norm = normalizeTeamKey(name);
-        if (norm && !teamNameToId.has(norm)) teamNameToId.set(norm, id);
-        if (tag && !teamNameToId.has(tag.toLowerCase())) teamNameToId.set(tag.toLowerCase(), id);
-      }
-
-      const [hawkMatches, rawOd, recentPro] = await Promise.all([
-        fetchHawkLiveMatches(forceRefresh, teamNameToId),
-        fetchOpenDota<Array<Record<string, unknown>>>(
-          '/live',
-          {},
-          15 * 1000,
-          forceRefresh
-        ).catch(() => [] as Array<Record<string, unknown>>),
-        fetchOpenDota<Array<Record<string, unknown>>>(
-          '/proMatches',
-          {},
-          60 * 1000,
-          forceRefresh
-        ).catch(() => [] as Array<Record<string, unknown>>),
-      ]);
-
-      const finishedIds = new Set<string>(
-        (Array.isArray(recentPro) ? recentPro : [])
-          .slice(0, 60)
-          .map((m) => String(m.match_id || ''))
-          .filter(Boolean)
-      );
-      const nowSec = Math.floor(Date.now() / 1000);
-
-      const odMapped = (Array.isArray(rawOd) ? rawOd : [])
-        .filter((g) => {
-          const matchIdStr = String(g.match_id || '');
-          if (matchIdStr && finishedIds.has(matchIdStr)) return false;
-          const lastUpdate = Number(g.last_update_time) || 0;
-          if (lastUpdate > 0 && nowSec - lastUpdate > 300) return false;
-          const leagueId = Number(g.league_id) || 0;
-          const rTeam = Number(g.team_id_radiant) || 0;
-          const dTeam = Number(g.team_id_dire) || 0;
-          return leagueId > 0 || (rTeam > 0 && dTeam > 0);
-        })
-        .map((g) => {
-          const rawPlayers = Array.isArray(g.players)
-            ? (g.players as Array<Record<string, unknown>>)
-            : [];
-          const players = rawPlayers
-            .map((p, idx) => ({
-              account_id: typeof p.account_id === 'number' ? p.account_id : null,
-              hero_id: Number(p.hero_id) || 0,
-              team: Number(p.team) === 1 ? 1 : 0,
-              team_slot: Number(p.team_slot) || idx + 1,
-              name: String(p.name || (p.account_id ? `Player #${p.account_id}` : `Player ${idx + 1}`)).trim(),
-            }))
-            .sort((a, b) => (a.team !== b.team ? a.team - b.team : a.team_slot - b.team_slot))
-            .map(({ team_slot: _slot, ...rest }) => rest);
-
-          return {
-            match_id: String(g.match_id || ''),
-            league_id: Number(g.league_id) || 0,
-            radiant_team_id: Number(g.team_id_radiant) || 0,
-            dire_team_id: Number(g.team_id_dire) || 0,
-            radiant_name: String(g.team_name_radiant || 'Radiant').trim(),
-            dire_name: String(g.team_name_dire || 'Dire').trim(),
-            radiant_score: Number(g.radiant_score) || 0,
-            dire_score: Number(g.dire_score) || 0,
-            radiant_lead: Number(g.radiant_lead) || 0,
-            game_time: Number(g.game_time) || 0,
-            spectators: Number(g.spectators) || 0,
-            average_mmr: Number(g.average_mmr) || 0,
-            players,
-            source: 'OpenDota' as const,
-            map_number: undefined as number | undefined,
-            league_name: undefined as string | undefined,
-            best_of: undefined as number | undefined,
-            series_score: undefined as string | undefined,
-          };
-        });
-
-      type MergedLive = (typeof odMapped)[number] | (typeof hawkMatches)[number];
-      const allLive: MergedLive[] = [...hawkMatches, ...odMapped];
-
-      const isSameLiveMatch = (a: MergedLive, b: MergedLive): boolean => {
-        if (a.match_id && b.match_id && a.match_id === b.match_id) return true;
-
-        const aNamed =
-          a.radiant_name && a.dire_name && a.radiant_name !== 'Radiant' && a.dire_name !== 'Dire';
-        const bNamed =
-          b.radiant_name && b.dire_name && b.radiant_name !== 'Radiant' && b.dire_name !== 'Dire';
-
-        if (aNamed && bNamed) {
-          const direct =
-            teamNamesMatchServer(a.radiant_name, b.radiant_name) &&
-            teamNamesMatchServer(a.dire_name, b.dire_name);
-          const swapped =
-            teamNamesMatchServer(a.radiant_name, b.dire_name) &&
-            teamNamesMatchServer(a.dire_name, b.radiant_name);
-          if (direct || swapped) return true;
-        }
-
-        if (
-          a.radiant_team_id > 0 &&
-          a.dire_team_id > 0 &&
-          b.radiant_team_id > 0 &&
-          b.dire_team_id > 0
-        ) {
-          const aPair = [a.radiant_team_id, a.dire_team_id].sort((x, y) => x - y);
-          const bPair = [b.radiant_team_id, b.dire_team_id].sort((x, y) => x - y);
-          if (aPair[0] === bPair[0] && aPair[1] === bPair[1]) return true;
-        }
-
-        // Fallback: same active 10-hero lobby across feeds even if team tag/sponsor differs
-        const aHeroes = new Set(a.players.map((p) => p.hero_id).filter((h) => h > 0));
-        const bHeroes = new Set(b.players.map((p) => p.hero_id).filter((h) => h > 0));
-        if (aHeroes.size >= 6 && bHeroes.size >= 6) {
-          let overlap = 0;
-          for (const h of aHeroes) {
-            if (bHeroes.has(h)) overlap++;
-          }
-          if (overlap >= 7) return true;
-        }
-
-        return false;
-      };
-
-      const mergePlayersAccountIds = (
-        primary: MergedLive['players'],
-        secondary: MergedLive['players']
-      ): MergedLive['players'] => {
-        if (secondary.length === 0) return primary;
-        const byHero = new Map<number, { account_id: number | null; name: string }>();
-        for (const p of secondary) {
-          if (p.hero_id > 0 && p.account_id) {
-            byHero.set(p.hero_id, { account_id: p.account_id, name: p.name });
-          }
-        }
-        return primary.map((p) => {
-          if (p.account_id) return p;
-          const hit = p.hero_id > 0 ? byHero.get(p.hero_id) : undefined;
-          return hit ? { ...p, account_id: hit.account_id } : p;
-        });
-      };
-
-      // Merge & deduplicate Hawk.live + OpenDota entries for the same live match
-      const dedupedList: MergedLive[] = [];
-      for (const m of allLive) {
-        const matchIdx = dedupedList.findIndex((ex) => isSameLiveMatch(ex, m));
-        if (matchIdx === -1) {
-          dedupedList.push(m);
-          continue;
-        }
-
-        const existing = dedupedList[matchIdx];
-        const curHeroes = m.players.filter((p) => p.hero_id > 0).length;
-        const prevHeroes = existing.players.filter((p) => p.hero_id > 0).length;
-
-        if (existing.source === 'Hawk.live' && m.source === 'OpenDota') {
-          if (curHeroes > prevHeroes) {
-            dedupedList[matchIdx] = {
-              ...m,
-              map_number: existing.map_number,
-              league_name: existing.league_name,
-              best_of: existing.best_of,
-              series_score: existing.series_score,
-            };
-          } else {
-            // Check whether Radiant/Dire sides align before copying OpenDota team IDs
-            const sameOrientation =
-              teamNamesMatchServer(existing.radiant_name, m.radiant_name) ||
-              teamNamesMatchServer(existing.dire_name, m.dire_name);
-            dedupedList[matchIdx] = {
-              ...existing,
-              league_id: existing.league_id || m.league_id,
-              radiant_team_id:
-                existing.radiant_team_id || (sameOrientation ? m.radiant_team_id : m.dire_team_id),
-              dire_team_id:
-                existing.dire_team_id || (sameOrientation ? m.dire_team_id : m.radiant_team_id),
-              spectators: Math.max(existing.spectators, m.spectators),
-              players: mergePlayersAccountIds(existing.players, m.players),
-            };
-          }
-        } else {
-          const curId = Number(m.match_id) || 0;
-          const prevId = Number(existing.match_id) || 0;
-          if (curId > prevId || (curId === prevId && m.game_time < existing.game_time)) {
-            dedupedList[matchIdx] = m;
-          }
-        }
-      }
-
-      const matches = dedupedList.sort((a, b) => {
-        // Put real tournament matches (league_id > 0 / Hawk.live) actively drafting right at the top
-        const aNamed = a.radiant_name !== 'Radiant' && a.dire_name !== 'Dire' ? 1 : 0;
-        const bNamed = b.radiant_name !== 'Radiant' && b.dire_name !== 'Dire' ? 1 : 0;
-        if (aNamed !== bNamed) return bNamed - aNamed;
-        const aLeague = a.league_id > 0 || a.source === 'Hawk.live' ? 1 : 0;
-        const bLeague = b.league_id > 0 || b.source === 'Hawk.live' ? 1 : 0;
-        if (aLeague !== bLeague) return bLeague - aLeague;
-        const aDraft = a.game_time <= 60 ? 1 : 0;
-        const bDraft = b.game_time <= 60 ? 1 : 0;
-        if (aDraft !== bDraft) return bDraft - aDraft;
-        if (a.source !== b.source) return a.source === 'Hawk.live' ? -1 : 1;
-        return b.spectators - a.spectators;
-      });
-
+      const matches = await getMergedLiveMatches(forceRefresh);
       res.setHeader('Cache-Control', 'no-store');
       res.json({ matches, fetchedAt: Date.now() });
     } catch (err) {
@@ -1693,16 +1707,13 @@ async function startServer() {
     }
   });
 
-  // 9. Polymarket live & upcoming Dota 2 odds markets
-  app.get('/api/polymarket/dota2', async (req: Request, res: Response) => {
-    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const getLivePolymarketDota2Events = async (
+    forceRefresh: boolean
+  ): Promise<{ events: PolymarketEvent[]; fetchedAt: number }> => {
     const cacheKey = '__polymarket_dota2_events';
     if (!forceRefresh) {
-      const cached = getCached<{ events: unknown[]; fetchedAt: number }>(cacheKey);
-      if (cached) {
-        res.json(cached);
-        return;
-      }
+      const cached = getCached<{ events: PolymarketEvent[]; fetchedAt: number }>(cacheKey);
+      if (cached) return cached;
     }
 
     const parseJsonStringArray = (val: unknown): string[] => {
@@ -1737,7 +1748,7 @@ async function startServer() {
       const rawEvents = (await upstream.json()) as Array<Record<string, unknown>>;
       const staleCutoffMs = Date.now() - 8 * 60 * 60 * 1000;
 
-      const events = (Array.isArray(rawEvents) ? rawEvents : [])
+      const events: PolymarketEvent[] = (Array.isArray(rawEvents) ? rawEvents : [])
         .filter((ev) => {
           if (typeof ev.endDate === 'string') {
             const endMs = Date.parse(ev.endDate);
@@ -1750,9 +1761,6 @@ async function startServer() {
             ? (ev.markets as Array<Record<string, unknown>>)
             : [];
 
-          // Detect if a BO3 is tied 1-1 (Game 3 Decider) or BO5 is tied 2-2 (Game 5 Decider).
-          // Polymarket does not create a separate "Game 3 Winner" market for BO3 deciders —
-          // the Match Winner market IS the single-map deciding game!
           const titleStr = String(ev.title || '');
           const isBo3Event = /\(bo3\)/i.test(titleStr);
           const isBo5Event = /\(bo5\)/i.test(titleStr);
@@ -1793,6 +1801,7 @@ async function startServer() {
             .map((m) => {
               const outcomes = parseJsonStringArray(m.outcomes);
               const priceStrings = parseJsonStringArray(m.outcomePrices);
+              const tokenIds = parseJsonStringArray(m.clobTokenIds);
               const p0 = Number(priceStrings[0]);
               const p1 = Number(priceStrings[1]);
               if (
@@ -1830,6 +1839,10 @@ async function startServer() {
                 marketType,
                 outcomes: [outcomes[0].trim(), outcomes[1].trim()] as [string, string],
                 prices: [p0, p1] as [number, number],
+                clobTokenIds:
+                  tokenIds.length >= 2 && tokenIds[0] && tokenIds[1]
+                    ? ([tokenIds[0].trim(), tokenIds[1].trim()] as [string, string])
+                    : undefined,
                 bestBid: typeof m.bestBid === 'number' ? m.bestBid : null,
                 bestAsk: typeof m.bestAsk === 'number' ? m.bestAsk : null,
                 volume: Number(m.volumeNum) || 0,
@@ -1839,7 +1852,6 @@ async function startServer() {
             })
             .filter((m): m is NonNullable<typeof m> => m !== null)
             .sort((a, b) => {
-              // Put active individual map lines (Game 1, Game 2, Game 3) first in order, then Match Winner
               if (a.marketType !== b.marketType) return a.marketType === 'map' ? -1 : 1;
               return a.label.localeCompare(b.label, undefined, { numeric: true });
             });
@@ -1867,12 +1879,21 @@ async function startServer() {
 
       const payload = { events, fetchedAt: Date.now() };
       setCached(cacheKey, payload, 25 * 1000);
+      return payload;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // 9. Polymarket live & upcoming Dota 2 odds markets
+  app.get('/api/polymarket/dota2', async (req: Request, res: Response) => {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    try {
+      const payload = await getLivePolymarketDota2Events(forceRefresh);
       res.json(payload);
     } catch (err) {
       console.error('Polymarket Dota 2 fetch error:', err instanceof Error ? err.message : err);
       res.status(502).json({ error: 'Unable to fetch live Dota 2 odds from Polymarket.' });
-    } finally {
-      clearTimeout(timer);
     }
   });
 
@@ -1922,7 +1943,7 @@ async function startServer() {
     }
     const fetched = Array.from(byId.values());
     if (fetched.length > 0) {
-      setCached(eventsCacheKey, fetched, 15 * 60 * 1000);
+      setCached(eventsCacheKey, fetched, 3 * 60 * 1000);
     }
     return fetched;
   }
@@ -2117,6 +2138,11 @@ async function startServer() {
       nigma: ['nigmagalaxy', 'nigma', 'ngx'],
       playtime: ['playtime', 'pt'],
       nemesis: ['nemesis', 'teamnemesis'],
+      tidebound: ['tidebound', 'teamtidebound'],
+      gamerlegion: ['gamerlegion', 'gl'],
+      yellowsubmarine: ['yellowsubmarine', 'yes'],
+      innercircle: ['innercircle', 'ic'],
+      resilience: ['resilience', 'teamresilience'],
     };
 
     const normName = (raw: string) =>
@@ -2434,6 +2460,116 @@ async function startServer() {
     }
   });
 
+  // 12. 24/7 Headless Pick-10 Forward-Test Logger & Auto-Settler API
+  const forwardWorker = new ForwardLedgerWorker({
+    fetchBootstrapCore: async (limit, forceRefresh) => {
+      const core = await buildBootstrapCoreData(limit, forceRefresh);
+      return { heroes: core.heroes, teams: core.teams, matches: core.matches };
+    },
+    fetchRecentProMatches: async (limit, forceRefresh) => {
+      const proPlayerNames = await fetchProPlayerMap();
+      return fetchTrainingMatches(limit, proPlayerNames, forceRefresh);
+    },
+    fetchMatchById: lookupOpenDotaMatchById,
+    fetchLiveMatches: getMergedLiveMatches,
+    fetchPolymarketEvents: async (forceRefresh) => {
+      const payload = await getLivePolymarketDota2Events(forceRefresh);
+      return payload.events;
+    },
+  });
+
+  app.get('/api/forward-ledger', async (_req: Request, res: Response) => {
+    try {
+      const payload = await forwardWorker.getLedgerResponse();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      console.error('Forward ledger read error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Unable to load forward-test ledger.' });
+    }
+  });
+
+  app.post('/api/forward-ledger/scan', async (_req: Request, res: Response) => {
+    try {
+      const scanResult = await forwardWorker.scanLiveDraftsOnce();
+      const ledger = await forwardWorker.getLedgerResponse();
+      res.json({ ...scanResult, ledger });
+    } catch (err) {
+      console.error('Forward scan error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Unable to run live draft scan.' });
+    }
+  });
+
+  app.post('/api/forward-ledger/settle', async (_req: Request, res: Response) => {
+    try {
+      const settleResult = await forwardWorker.settlePendingEntriesOnce();
+      const ledger = await forwardWorker.getLedgerResponse();
+      res.json({ ...settleResult, ledger });
+    } catch (err) {
+      console.error('Forward settle error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Unable to settle pending forward-test entries.' });
+    }
+  });
+
+  app.post('/api/forward-ledger/retrain', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const force = body.force === true;
+      const refreshData = body.refreshData === true;
+      await forwardWorker.retrainModel(force, refreshData);
+      const ledger = await forwardWorker.getLedgerResponse();
+      res.json({ ledger });
+    } catch (err) {
+      console.error('Forward retrain error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Unable to refit headless forward-test model.' });
+    }
+  });
+
+  app.post('/api/forward-ledger/config', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+      if (typeof body.freezeModel === 'boolean') patch.freezeModel = body.freezeModel;
+      if (typeof body.startingBankroll === 'number' && Number.isFinite(body.startingBankroll)) {
+        patch.startingBankroll = body.startingBankroll;
+      }
+      if (typeof body.minEvPct === 'number' && Number.isFinite(body.minEvPct)) {
+        patch.minEvPct = body.minEvPct;
+      }
+      if (typeof body.kellyMultiplier === 'number' && Number.isFinite(body.kellyMultiplier)) {
+        patch.kellyMultiplier = body.kellyMultiplier;
+      }
+      if (typeof body.maxStakePct === 'number' && Number.isFinite(body.maxStakePct)) {
+        patch.maxStakePct = body.maxStakePct;
+      }
+
+      await forwardWorker.updateConfig(patch);
+      const ledger = await forwardWorker.getLedgerResponse();
+      res.json({ ledger });
+    } catch (err) {
+      console.error('Forward config update error:', err instanceof Error ? err.message : err);
+      res.status(400).json({ error: 'Unable to update forward-test configuration.' });
+    }
+  });
+
+  app.get('/api/forward-ledger/export.csv', async (_req: Request, res: Response) => {
+    try {
+      const csv = await forwardWorker.exportCsv();
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="aegis-forward-ledger-${dateStamp}.csv"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(csv);
+    } catch (err) {
+      console.error('Forward CSV export error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Unable to export forward-test CSV.' });
+    }
+  });
+
   if (IS_PROD) {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
@@ -2450,6 +2586,9 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Aegis Quant server running at http://0.0.0.0:${PORT}`);
+    if (process.env.DISABLE_FORWARD_WORKER !== '1') {
+      void forwardWorker.start();
+    }
   });
 }
 

@@ -1,5 +1,7 @@
 import type {
   BootstrapPayload,
+  ForwardLedgerConfig,
+  ForwardLedgerResponse,
   HeadToHeadResponse,
   HeroMatchupEntry,
   LiveOpenDotaMatch,
@@ -246,5 +248,67 @@ export async function fetchPolymarketBacktestPrices(
 
   return res.json();
 }
+
+export async function fetchForwardLedger(): Promise<ForwardLedgerResponse> {
+  return fetchJson<ForwardLedgerResponse>('/api/forward-ledger');
+}
+
+export async function triggerForwardScan(): Promise<{
+  capturedNow: number;
+  activePolyDrafts: number;
+  ledger: ForwardLedgerResponse;
+}> {
+  const res = await fetch('/api/forward-ledger/scan', { method: 'POST' });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body?.error || `Live scan failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function triggerForwardSettle(): Promise<{
+  settledNow: number;
+  voidedNow: number;
+  ledger: ForwardLedgerResponse;
+}> {
+  const res = await fetch('/api/forward-ledger/settle', { method: 'POST' });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body?.error || `Settlement check failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function triggerForwardRetrain(
+  force = true,
+  refreshData = true
+): Promise<{ ledger: ForwardLedgerResponse }> {
+  const res = await fetch('/api/forward-ledger/retrain', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force, refreshData }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body?.error || `Model refit failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function updateForwardConfig(
+  patch: Partial<ForwardLedgerConfig>
+): Promise<{ ledger: ForwardLedgerResponse }> {
+  const res = await fetch('/api/forward-ledger/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body?.error || `Config update failed (${res.status})`);
+  }
+  return res.json();
+}
+
 
 

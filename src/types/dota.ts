@@ -426,6 +426,7 @@ export interface PolymarketMarketLine {
   marketType: 'series' | 'map';
   outcomes: [string, string];
   prices: [number, number]; // 0..1 share price
+  clobTokenIds?: [string, string];
   bestBid: number | null;
   bestAsk: number | null;
   volume: number;
@@ -512,3 +513,158 @@ export interface PolymarketArchiveEntry {
   startSec: number;
   title: string;
 }
+
+export interface ForwardOrderbookSideSnapshot {
+  tokenId: string | null;
+  bestBid: number | null;
+  bestAsk: number;
+  topAskSizeUsd: number | null;
+  askDepth1cUsd: number | null;
+  vwapAsk: number;
+  levelsUsed: number;
+  source: 'clob-l2' | 'gamma-bbo' | 'mid-fallback';
+}
+
+export interface ForwardLedgerEntry {
+  id: string;
+  stableKey: string;
+  capturedAt: number; // unix ms when Pick 10 locked and snapshot was frozen
+  gameTimeAtCapture: number; // in-game seconds when frozen
+  liveSource: 'Hawk.live' | 'OpenDota';
+  matchId: string;
+  leagueName: string;
+  mapNumber: number | null;
+  seriesScore: string | null;
+  radiantTeamId: number;
+  direTeamId: number;
+  radiantName: string;
+  direName: string;
+  radiantHeroes: number[];
+  direHeroes: number[];
+  polymarketEventTitle: string;
+  polymarketMarketLabel: string;
+  polymarketMarketId: string;
+  polymarketSwapped: boolean;
+  marketMidRad: number;
+  marketMidDire: number;
+  radiantBook: ForwardOrderbookSideSnapshot;
+  direBook: ForwardOrderbookSideSnapshot;
+  modelVersionTag: string;
+  modelTrainedAt: number | null;
+  modelPatchName: string;
+  modelTrainingCount: number;
+  appliedDraftBeta: number;
+  rawModelRadProb: number;
+  anchoredRadProb: number;
+  draftResidualLogit: number;
+  logisticProb: number;
+  gbdtProb: number;
+  neuralProb: number;
+  ensembleStd: number;
+  recommendation: 'Buy Radiant' | 'Buy Dire' | 'No Edge (Pass)';
+  passReason: string | null;
+  pickSide: 'Radiant' | 'Dire' | 'Pass';
+  pickTeam: string;
+  evPct: number;
+  edgePct: number;
+  kellyPct: number;
+  intendedStakeUsd: number;
+  fillPrice: number | null;
+  marketMidForPick: number | null;
+  slippageCents: number | null;
+  spreadCents: number | null;
+  topBookDepthUsd: number | null;
+  status: 'pending' | 'settled' | 'void';
+  actualRadiantWin: boolean | null;
+  settledAt: number | null;
+  settledMatchId: number | null;
+  settlementMethod: 'match-id' | 'hero-team-match' | 'expired-void' | null;
+  won: boolean | null;
+  pnlUsd: number;
+  bankrollBefore: number;
+  bankrollAfter: number;
+}
+
+export interface ForwardLedgerConfig {
+  enabled: boolean;
+  freezeModel: boolean;
+  startingBankroll: number;
+  pollIntervalSec: number;
+  retrainIntervalHours: number;
+  minEvPct: number;
+  kellyMultiplier: number;
+  maxStakePct: number;
+}
+
+export interface ForwardModelState {
+  ready: boolean;
+  training: boolean;
+  trainedAt: number | null;
+  trainingMatchCount: number;
+  patchName: string;
+  oofAcc: number;
+  oofLogLoss: number;
+  oofRocAuc: number;
+  learnedBeta: number;
+  modelVersionTag: string;
+  lastError: string | null;
+}
+
+export interface ForwardWorkerRuntime {
+  startedAt: number;
+  lastScanAt: number | null;
+  lastSettleAt: number | null;
+  scansCompleted: number;
+  activeLiveCount: number;
+  activePolymarketDraftCount: number;
+  lastScanNote: string;
+  ledgerFilePath: string;
+}
+
+export interface ForwardLedgerStats {
+  totalCaptured: number;
+  pendingCount: number;
+  settledMapsCount: number;
+  voidCount: number;
+  betsPlacedTotal: number;
+  betsPending: number;
+  betsSettled: number;
+  betsWon: number;
+  betsLost: number;
+  winRatePct: number;
+  currentBankroll: number;
+  netPnlUsd: number;
+  netReturnPct: number;
+  totalStakedUsd: number;
+  maxDrawdownPct: number;
+  avgSlippageCents: number | null;
+  avgAskDepth1cUsd: number | null;
+  l2CaptureRatePct: number;
+  brierSkillScore: number;
+  brierPValue: number;
+  roiPValue: number;
+  sharpeRatio: number;
+  expectedEvPct: number;
+  realizedRoiPct: number;
+  modelLogLoss: number;
+  marketLogLoss: number;
+}
+
+export interface ForwardEquityPoint {
+  idx: number;
+  label: string;
+  capturedAt: number;
+  bankroll: number;
+  pnl: number;
+  matchup: string;
+}
+
+export interface ForwardLedgerResponse {
+  config: ForwardLedgerConfig;
+  modelState: ForwardModelState;
+  runtime: ForwardWorkerRuntime;
+  stats: ForwardLedgerStats;
+  equityCurve: ForwardEquityPoint[];
+  entries: ForwardLedgerEntry[];
+}
+

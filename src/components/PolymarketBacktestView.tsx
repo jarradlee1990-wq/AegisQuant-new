@@ -80,14 +80,19 @@ interface SimulatedLedgerRow {
 
 function buildTournamentOptions(matchList: ProMatchRecord[]): TournamentOption[] {
   const byLeague = new Map<string, ProMatchRecord[]>();
+  let latestGlobalTime = 0;
   for (const m of matchList) {
+    if (m.start_time > latestGlobalTime) latestGlobalTime = m.start_time;
     const name = m.league_name || 'Pro Circuit';
     const arr = byLeague.get(name) ?? [];
     arr.push(m);
     byLeague.set(name, arr);
   }
+  const refNowSec = Math.max(latestGlobalTime, Math.floor(Date.now() / 1000));
+  const activeCutoffSec = refNowSec - 72 * 3600;
   const stageGapSec = 10 * 86400;
   const options: TournamentOption[] = [];
+
   for (const [leagueName, maps] of byLeague.entries()) {
     const sorted = [...maps].sort((a, b) => a.start_time - b.start_time);
     const clusters: ProMatchRecord[][] = [];
@@ -102,9 +107,14 @@ function buildTournamentOptions(matchList: ProMatchRecord[]): TournamentOption[]
         lastCluster.push(m);
       }
     }
+    const isEligible = (c: ProMatchRecord[]) => {
+      const lastT = c[c.length - 1]?.start_time ?? 0;
+      return c.length >= 6 || (c.length >= 1 && lastT >= activeCutoffSec);
+    };
+    const eligibleCount = clusters.filter(isEligible).length;
     clusters.forEach((cluster, idx) => {
-      if (cluster.length < 6) return;
-      const isMulti = clusters.filter((c) => c.length >= 6).length > 1;
+      if (!isEligible(cluster)) return;
+      const isMulti = eligibleCount > 1;
       const label =
         isMulti && idx < clusters.length - 1
           ? `${leagueName} (Qualifiers / Stage ${idx + 1})`
@@ -205,6 +215,7 @@ export function PolymarketBacktestView({
   const activeLeague = selectedLeague || defaultLeague;
 
   const [running, setRunning] = useState(false);
+  const [syncingMatches, setSyncingMatches] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -736,16 +747,40 @@ export function PolymarketBacktestView({
               onChange={(e) => setSelectedLeague(e.target.value)}
               className="px-3 py-2 text-xs font-medium bg-[#0B0F17] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-amber-500 min-w-[260px]"
             >
-              {tournaments.map((t) => (
-                <option key={t.leagueName} value={t.leagueName}>
-                  {t.leagueName === ALL_RECENT_POOLED_KEY
-                    ? `All Recent Tier-1 Events (Pooled OOS · ${t.maps.length} maps)`
-                    : t.leagueName === TI_2026_OPTION_KEY
-                    ? 'The International 2026 (147 maps · Aug 13–23)'
-                    : `${t.leagueName} (${t.maps.length} maps)`}
-                </option>
-              ))}
+              {tournaments.map((t) => {
+                const isLiveRecent =
+                  t.leagueName !== ALL_RECENT_POOLED_KEY &&
+                  t.leagueName !== TI_2026_OPTION_KEY &&
+                  Date.now() / 1000 - t.lastTime <= 36 * 3600;
+                return (
+                  <option key={t.leagueName} value={t.leagueName}>
+                    {t.leagueName === ALL_RECENT_POOLED_KEY
+                      ? `All Recent Tier-1 Events (Pooled OOS · ${t.maps.length} maps)`
+                      : t.leagueName === TI_2026_OPTION_KEY
+                      ? 'The International 2026 (147 maps · Aug 13–23)'
+                      : `${t.leagueName} (${t.maps.length} ${t.maps.length === 1 ? 'map' : 'maps'}${isLiveRecent ? ' · Active' : ''})`}
+                  </option>
+                );
+              })}
             </select>
+
+            <button
+              type="button"
+              disabled={running || syncingMatches}
+              onClick={async () => {
+                setSyncingMatches(true);
+                setErrorMsg(null);
+                try {
+                  await onSyncLatestMatches();
+                } finally {
+                  setSyncingMatches(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingMatches ? 'animate-spin' : ''}`} />
+              <span>{syncingMatches ? 'Syncing...' : 'Sync Matches'}</span>
+            </button>
 
             <button
               type="button"
