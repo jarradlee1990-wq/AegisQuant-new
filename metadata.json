@@ -1,0 +1,6 @@
+{
+  "name": "Aegis Quant — Dota 2 Pro Match Predictor",
+  "description": "Neural network match prediction workbench trained on live OpenDota professional match data, head-to-head team history, hero synergy matrices, and individual player-hero performance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

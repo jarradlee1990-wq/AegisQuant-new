@@ -1,0 +1,514 @@
+export interface HeroStat {
+  id: number;
+  name: string;
+  localized_name: string;
+  primary_attr: 'str' | 'agi' | 'int' | 'all';
+  attack_type: 'Melee' | 'Ranged';
+  roles: string[];
+  img: string;
+  icon: string;
+  pro_pick: number;
+  pro_win: number;
+  pro_ban: number;
+  immortal_pick: number;
+  immortal_win: number;
+}
+
+export interface ProTeam {
+  team_id: number;
+  rating: number;
+  wins: number;
+  losses: number;
+  last_match_time: number;
+  name: string;
+  tag: string;
+  logo_url: string | null;
+}
+
+export interface ProMatchPlayer {
+  account_id: number | null;
+  hero_id: number;
+  player_slot: number;
+  kills: number;
+  deaths: number;
+  assists: number;
+  gold_per_min: number;
+  xp_per_min: number;
+  name?: string;
+}
+
+export interface PickBan {
+  is_pick: boolean;
+  hero_id: number;
+  team: number; // 0 = Radiant, 1 = Dire
+  order: number;
+}
+
+export interface ProMatchRecord {
+  match_id: number;
+  start_time: number;
+  duration: number;
+  radiant_win: boolean;
+  radiant_team_id: number;
+  dire_team_id: number;
+  radiant_name: string;
+  dire_name: string;
+  league_name: string;
+  league_tier?: string;
+  patch?: number;
+  patch_name?: string;
+  radiant_heroes: number[];
+  dire_heroes: number[];
+  picks_bans?: PickBan[];
+  players: ProMatchPlayer[];
+}
+
+export interface TeamPlayerInfo {
+  account_id: number;
+  name: string;
+  games_played: number;
+  wins: number;
+  is_current_team_member: boolean;
+}
+
+export interface TeamMatchSummary {
+  match_id: number;
+  radiant_win: boolean;
+  radiant: boolean;
+  duration: number;
+  start_time: number;
+  league_name: string;
+  opposing_team_id: number;
+  opposing_team_name: string;
+  opposing_team_logo: string | null;
+}
+
+export interface TeamHeroStat {
+  hero_id: number;
+  localized_name: string;
+  games_played: number;
+  wins: number;
+}
+
+export interface TeamProfileResponse {
+  team_id: number;
+  players: TeamPlayerInfo[];
+  recentMatches: TeamMatchSummary[];
+  heroes: TeamHeroStat[];
+}
+
+export interface HeadToHeadMatch {
+  match_id: number;
+  start_time: number;
+  duration: number;
+  league_name: string;
+  teamA_won: boolean;
+  teamA_was_radiant: boolean;
+}
+
+export interface HeadToHeadResponse {
+  teamAId: number;
+  teamBId: number;
+  seasonWindowDays: number;
+  totalMatches: number;
+  teamAWins: number;
+  teamBWins: number;
+  seasonMatches: number;
+  seasonTeamAWins: number;
+  seasonTeamBWins: number;
+  matches: HeadToHeadMatch[];
+}
+
+export interface PlayerHeroRecord {
+  hero_id: number;
+  games: number;
+  win: number;
+  last_played: number;
+}
+
+export interface PlayerPerformanceResponse {
+  account_id: number;
+  seasonWins: number;
+  seasonLosses: number;
+  heroes: PlayerHeroRecord[];
+}
+
+export interface HeroMatchupEntry {
+  hero_id: number;
+  games_played: number;
+  wins: number;
+}
+
+export interface BootstrapPayload {
+  heroes: HeroStat[];
+  teams: ProTeam[];
+  proPlayerNames: Record<number, string>;
+  matches: ProMatchRecord[];
+  fetchedAt: number;
+  source: string;
+}
+
+export type FeatureGroup =
+  | 'Team & H2H'
+  | 'Hero Meta & Synergy'
+  | 'Draft & Composition'
+  | 'Player History';
+
+export type FeatureKey =
+  | 'teamEloDiff'
+  | 'playerEloDiff'
+  | 'oppAdjFormDiff'
+  | 'tournamentMomentumDiff'
+  | 'teamSideAffinityDiff'
+  | 'h2hWinRateDiff'
+  | 'h2hMomentum'
+  | 'inSeriesMomentum'
+  | 'patchHeroWinDiff'
+  | 'synergyDiff'
+  | 'counterMatchupDiff'
+  | 'hardCounterTailDiff'
+  | 'lastPickLeverageDiff'
+  | 'draftScalingDiff'
+  | 'draftControlDiff'
+  | 'draftRangeBalanceDiff'
+  | 'playerOverallWinDiff'
+  | 'playerHeroAlphaDiff'
+  | 'playerHeroExpDiff'
+  | 'playerFarmPaceDiff';
+
+export interface FeatureDefinition {
+  key: FeatureKey;
+  label: string;
+  group: FeatureGroup;
+  description: string;
+}
+
+export interface PatchSideSummary {
+  patchId: number;
+  patchName: string;
+  games: number;
+  radiantWins: number;
+  radiantWinRate: number;
+}
+
+export interface MapSideStats {
+  currentPatchId: number | null;
+  currentPatchName: string;
+  currentPatchGames: number;
+  currentPatchRadiantWins: number;
+  currentPatchRadiantWinRate: number;
+  currentPatchSmoothedRadiantWinRate: number;
+  overallGames: number;
+  overallRadiantWins: number;
+  overallRadiantWinRate: number;
+  favoredSide: 'Radiant' | 'Dire' | 'Even';
+  radiantEloOffset: number;
+  patchBreakdown: PatchSideSummary[];
+}
+
+export interface TeamSideSplit {
+  radiantGames: number;
+  radiantWins: number;
+  radiantWinRate: number;
+  direGames: number;
+  direWins: number;
+  direWinRate: number;
+  radiantSideAlpha: number;
+  direSideAlpha: number;
+}
+
+export interface TrainingSample {
+  match_id: number;
+  start_time: number;
+  radiant_name: string;
+  dire_name: string;
+  league_name: string;
+  league_tier?: string;
+  patch?: number;
+  patch_name?: string;
+  radiant_win: number; // 1 or 0
+  features: number[];
+  rawFeatureMap: Record<FeatureKey, number>;
+  ratingUncertainty: number; // Combined Glicko RD normalized [0..1]
+  lastPickSide: 'radiant' | 'dire' | 'unknown';
+}
+
+export interface HyperParameters {
+  hidden1: number;
+  hidden2: number;
+  learningRate: number;
+  epochs: number;
+  l2Lambda: number;
+  batchSize: number;
+  validationRatio: number;
+  ensembleSize: number;
+  gbdtTrees: number;
+  gbdtMaxDepth: number;
+  gbdtLearningRate: number;
+  cvFolds: number;
+  burnInRatio: number;
+}
+
+export interface EpochMetrics {
+  epoch: number;
+  trainLoss: number;
+  valLoss: number;
+  trainAcc: number;
+  valAcc: number;
+  stage?: string;
+}
+
+export interface CalibrationBin {
+  bucketLabel: string;
+  meanPredicted: number;
+  actualWinRate: number;
+  count: number;
+}
+
+export interface BacktestPrediction {
+  match_id: number;
+  start_time: number;
+  radiant_name: string;
+  dire_name: string;
+  league_name: string;
+  actualRadiantWin: boolean;
+  predictedRadiantProb: number;
+  correct: boolean;
+  brierError: number;
+  split: 'train' | 'val';
+}
+
+export interface FeatureImportanceItem {
+  key: FeatureKey;
+  label: string;
+  group: FeatureGroup;
+  importance: number; // normalized 0..100
+  direction: number; // signed sensitivity
+}
+
+export interface BaseModelMetrics {
+  key: 'logistic' | 'gbdt' | 'neural' | 'stacked';
+  label: string;
+  oofLogLoss: number;
+  oofBrier: number;
+  oofAcc: number;
+  oofRocAuc: number;
+  stackWeight: number;
+}
+
+export interface EnsemblePredictionDetail {
+  radiantProb: number;
+  logisticProb: number;
+  gbdtProb: number;
+  neuralProb: number;
+  ensembleStd: number; // Cross-model + bagged epistemic uncertainty (probability std)
+  draftResidualLogit: number;
+}
+
+export interface TrainedModelSummary {
+  hyperParams: HyperParameters;
+  trainCount: number;
+  valCount: number;
+  burnInCount: number;
+  productionTrainCount: number;
+  oofCount: number;
+  cvFolds: number;
+  finalTrainLoss: number;
+  finalValLoss: number;
+  rawValLoss: number;
+  finalTrainAcc: number;
+  finalValAcc: number;
+  brierScore: number;
+  rocAuc: number;
+  calibrationTemp: number;
+  calibrationBias: number;
+  ensembleSize: number;
+  stackWeights: {
+    logistic: number;
+    gbdt: number;
+    neural: number;
+  };
+  baseModels: BaseModelMetrics[];
+  history: EpochMetrics[];
+  calibration: CalibrationBin[];
+  featureImportances: FeatureImportanceItem[];
+  backtest: BacktestPrediction[];
+  trainedAt: number;
+}
+
+export interface SynergyPairDetail {
+  heroA: number;
+  heroB: number;
+  games: number;
+  winRate: number;
+  expectedWinRate: number;
+  synergyDelta: number; // winRate - expectedWinRate
+}
+
+export interface CounterPairDetail {
+  radiantHero: number;
+  direHero: number;
+  games: number;
+  radiantWinRate: number;
+  expectedWinRate: number;
+  advantageDelta: number;
+}
+
+export interface PlayerSlotAssignment {
+  accountId: number | null;
+  playerName: string;
+  heroId: number | null;
+}
+
+export interface PlayerSlotEvaluation {
+  side: 'radiant' | 'dire';
+  slotIndex: number;
+  accountId: number | null;
+  playerName: string;
+  heroId: number | null;
+  overallWinRate: number;
+  overallGames: number;
+  heroWinRate: number;
+  heroAlpha: number; // Hero WR minus player baseline WR
+  heroGames: number;
+  avgKda: number;
+  avgGpm: number;
+  avgXpm: number;
+  source: 'opendota-live' | 'season-dataset' | 'meta-baseline';
+}
+
+export interface PredictionAttribution {
+  group:
+    | 'Team Glicko & Form'
+    | 'Head-to-Head & Series'
+    | 'Time-Decayed Counters & Synergy'
+    | 'Draft Order & Composition'
+    | 'Player & Hero Alpha';
+  deltaPct: number; // contribution in percentage points toward Radiant win prob
+  detail: string;
+}
+
+export interface LivePredictionResult {
+  radiantWinProb: number;
+  direWinProb: number;
+  logisticProb: number;
+  gbdtProb: number;
+  neuralProb: number;
+  ensembleStd: number;
+  ratingUncertainty: number;
+  confidence: 'Low' | 'Moderate' | 'High';
+  features: Record<FeatureKey, number>;
+  attributions: PredictionAttribution[];
+  radiantSynergyPairs: SynergyPairDetail[];
+  direSynergyPairs: SynergyPairDetail[];
+  topCounters: CounterPairDetail[];
+  playerEvaluations: PlayerSlotEvaluation[];
+  teamSummary: {
+    radiantElo: number;
+    direElo: number;
+    radiantRd: number;
+    direRd: number;
+    radiantSeasonWinRate: number;
+    direSeasonWinRate: number;
+    radiantSideSplit: TeamSideSplit;
+    direSideSplit: TeamSideSplit;
+    mapSideStats: MapSideStats;
+    h2hMatches: number;
+    h2hRadiantWins: number;
+    h2hDireWins: number;
+  };
+}
+
+export interface PolymarketMarketLine {
+  id: string;
+  question: string;
+  label: string; // e.g., "Match Winner", "Game 1 Winner"
+  marketType: 'series' | 'map';
+  outcomes: [string, string];
+  prices: [number, number]; // 0..1 share price
+  bestBid: number | null;
+  bestAsk: number | null;
+  volume: number;
+  liquidity: number;
+  gameStartTime: string | null;
+}
+
+export interface PolymarketEvent {
+  id: string;
+  slug: string;
+  title: string;
+  startTime: string | null;
+  endDate: string | null;
+  markets: PolymarketMarketLine[];
+}
+
+export interface LiveOpenDotaPlayer {
+  account_id: number | null;
+  hero_id: number;
+  team: number; // 0 = Radiant, 1 = Dire
+  name: string;
+}
+
+export interface LiveOpenDotaMatch {
+  match_id: string;
+  league_id: number;
+  radiant_team_id: number;
+  dire_team_id: number;
+  radiant_name: string;
+  dire_name: string;
+  radiant_score: number;
+  dire_score: number;
+  radiant_lead: number;
+  game_time: number;
+  spectators: number;
+  average_mmr: number;
+  players: LiveOpenDotaPlayer[];
+  source?: 'Hawk.live' | 'OpenDota';
+  map_number?: number;
+  league_name?: string;
+  best_of?: number;
+  series_score?: string;
+}
+
+export interface SelectedPolymarketOdds {
+  eventTitle: string;
+  marketLabel: string;
+  marketType: 'series' | 'map';
+  radiantTeamLabel: string;
+  direTeamLabel: string;
+  radiantPrice: number; // 0..1
+  direPrice: number; // 0..1
+  liquidity: number;
+  volume: number;
+}
+
+export interface BettingRiskSettings {
+  marketAnchorWeight: number; // 0..0.7 shrinkage toward market odds in anchored-full mode
+  draftResidualBeta: number; // Shrunk draft-residual multiplier (default 0.55 prior, or OOF-learned)
+  minEvPct: number; // minimum EV % above spread + fees
+  minSharePrice: number; // minimum share price (e.g., 0.30 = 30c) to block lottery longshots
+  kellyMultiplier: number; // e.g., 0.25 = 1/4-Kelly, 0.125 = 1/8-Kelly
+  maxStakePct: number; // max % of bankroll per single bet (e.g., 8%)
+  uncertaintyThrottle: number; // Epistemic uncertainty penalty strength (0..3, default 1.5)
+  takerFeePct: number; // Estimated fee / slippage friction % on notional (default 0.5%)
+}
+
+export interface PolymarketHistoricalMapPrice {
+  match_id: number;
+  gameNum: number;
+  seriesSize: number;
+  marketQuestion: string;
+  stage?: string;
+  isGame3ViaSeries: boolean;
+  preDraftRadMid: number | null;
+  postDraftRadMid: number | null;
+  hornTimestamp?: number | null;
+  draftMinutes?: number | null;
+  timingMethod?: 'clob-horn' | 'fallback';
+}
+
+export interface PolymarketArchiveEntry {
+  outcomes: [string, string];
+  startSec: number;
+  title: string;
+}
