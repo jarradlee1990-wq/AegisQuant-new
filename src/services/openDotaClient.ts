@@ -252,6 +252,39 @@ export async function fetchPolymarketBacktestPrices(
   return res.json();
 }
 
+const ADMIN_TOKEN_STORAGE_KEY = 'aegis_admin_token';
+
+export function getStoredAdminToken(): string {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '' : '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredAdminToken(token: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const trimmed = token.trim();
+    if (trimmed) {
+      window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function buildAdminHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  const token = getStoredAdminToken();
+  if (token) {
+    headers['X-Admin-Token'] = token;
+  }
+  return headers;
+}
+
 export async function fetchForwardLedger(): Promise<ForwardLedgerResponse> {
   return fetchJson<ForwardLedgerResponse>('/api/forward-ledger');
 }
@@ -261,7 +294,10 @@ export async function triggerForwardScan(): Promise<{
   activePolyDrafts: number;
   ledger: ForwardLedgerResponse;
 }> {
-  const res = await fetch('/api/forward-ledger/scan', { method: 'POST' });
+  const res = await fetch('/api/forward-ledger/scan', {
+    method: 'POST',
+    headers: buildAdminHeaders(),
+  });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body?.error || `Live scan failed (${res.status})`);
@@ -274,7 +310,10 @@ export async function triggerForwardSettle(): Promise<{
   voidedNow: number;
   ledger: ForwardLedgerResponse;
 }> {
-  const res = await fetch('/api/forward-ledger/settle', { method: 'POST' });
+  const res = await fetch('/api/forward-ledger/settle', {
+    method: 'POST',
+    headers: buildAdminHeaders(),
+  });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body?.error || `Settlement check failed (${res.status})`);
@@ -288,7 +327,7 @@ export async function triggerForwardRetrain(
 ): Promise<{ ledger: ForwardLedgerResponse }> {
   const res = await fetch('/api/forward-ledger/retrain', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAdminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ force, refreshData }),
   });
   if (!res.ok) {
@@ -303,7 +342,7 @@ export async function updateForwardConfig(
 ): Promise<{ ledger: ForwardLedgerResponse }> {
   const res = await fetch('/api/forward-ledger/config', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAdminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(patch),
   });
   if (!res.ok) {

@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import dotenv from 'dotenv';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -83,11 +85,119 @@ class OpenDotaRateLimitError extends Error {
 }
 
 let rateLimitedUntil = 0;
+let openDotaRemainingDay: number | null = null;
+let openDotaDailyExhaustedUntil = 0;
 let activeRequests = 0;
 let lastRequestStart = 0;
 const MAX_CONCURRENT_REQUESTS = 2;
-const MIN_REQUEST_SPACING_MS = 180;
+const MIN_REQUEST_SPACING_MS = 220;
 const requestQueue: Array<() => void> = [];
+
+function getOpenDotaQuotaStatus(): { remainingDay: number | null; rateLimited: boolean } {
+  const now = Date.now();
+  const limited =
+    now < openDotaDailyExhaustedUntil ||
+    now < rateLimitedUntil ||
+    (openDotaRemainingDay !== null && openDotaRemainingDay <= 5);
+  return {
+    remainingDay: openDotaRemainingDay,
+    rateLimited: limited,
+  };
+}
+
+function isAdminConfigured(): boolean {
+  return Boolean(process.env.ADMIN_TOKEN?.trim());
+}
+
+function requireAdminIfConfigured(req: Request, res: Response, next: NextFunction): void {
+  const expected = process.env.ADMIN_TOKEN?.trim();
+  if (!expected) {
+    next();
+    return;
+  }
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearer = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const customHeader = String(req.headers['x-admin-token'] || '').trim();
+  const provided = bearer || customHeader;
+
+  if (!provided) {
+    res.status(401).json({
+      error: 'Admin token required. Enter your ADMIN_TOKEN to modify forward-test controls.',
+      code: 'ADMIN_AUTH_REQUIRED',
+    });
+    return;
+  }
+
+  const hashA = crypto.createHash('sha256').update(expected).digest();
+  const hashB = crypto.createHash('sha256').update(provided).digest();
+  if (!crypto.timingSafeEqual(hashA, hashB)) {
+    res.status(403).json({
+      error: 'Invalid admin token.',
+      code: 'ADMIN_AUTH_INVALID',
+    });
+    return;
+  }
+  next();
+}
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const OPENDOTA_DISK_CACHE_PATH = path.resolve(DATA_DIR, 'opendota-cache.json');
+
+interface PersistedOpenDotaBootstrap {
+  savedAt: number;
+  heroes: HeroStat[];
+  teams: ProTeam[];
+  proPlayerNames: Record<number, string>;
+  matches: ProMatchRecord[];
+}
+
+let memoryBootstrapFallback: PersistedOpenDotaBootstrap | null = null;
+
+async function readBootstrapDiskCache(): Promise<PersistedOpenDotaBootstrap | null> {
+  if (memoryBootstrapFallback) return memoryBootstrapFallback;
+  try {
+    const raw = await fs.readFile(OPENDOTA_DISK_CACHE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PersistedOpenDotaBootstrap>;
+    if (
+      parsed &&
+      typeof parsed.savedAt === 'number' &&
+      Array.isArray(parsed.heroes) &&
+      Array.isArray(parsed.teams) &&
+      Array.isArray(parsed.matches) &&
+      parsed.matches.length >= 40
+    ) {
+      memoryBootstrapFallback = {
+        savedAt: parsed.savedAt,
+        heroes: parsed.heroes,
+        teams: parsed.teams,
+        proPlayerNames:
+          parsed.proPlayerNames && typeof parsed.proPlayerNames === 'object'
+            ? parsed.proPlayerNames
+            : {},
+        matches: parsed.matches,
+      };
+      return memoryBootstrapFallback;
+    }
+  } catch {
+    // Cache not yet written
+  }
+  return null;
+}
+
+async function writeBootstrapDiskCache(data: PersistedOpenDotaBootstrap): Promise<void> {
+  try {
+    memoryBootstrapFallback = data;
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    const tmp = path.resolve(DATA_DIR, `opendota-cache.${process.pid}.${Date.now()}.tmp`);
+    if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+    await fs.writeFile(tmp, JSON.stringify(data), 'utf8');
+    await fs.rename(tmp, OPENDOTA_DISK_CACHE_PATH);
+  } catch (err) {
+    console.warn('OpenDota disk cache write skipped:', err instanceof Error ? err.message : err);
+  }
+}
 
 async function acquireRequestSlot(): Promise<void> {
   if (activeRequests >= MAX_CONCURRENT_REQUESTS) {
@@ -131,7 +241,11 @@ async function fetchOpenDota<T>(
     return existing as Promise<T>;
   }
 
-  if (Date.now() < rateLimitedUntil) {
+  const now = Date.now();
+  if (now < openDotaDailyExhaustedUntil) {
+    throw new OpenDotaRateLimitError('OpenDota daily free API limit reached; using cached data & Hawk/Polymarket feeds');
+  }
+  if (now < rateLimitedUntil) {
     throw new OpenDotaRateLimitError();
   }
 
@@ -145,7 +259,8 @@ async function fetchOpenDota<T>(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 18000);
     try {
-      if (Date.now() < rateLimitedUntil) {
+      const tNow = Date.now();
+      if (tNow < openDotaDailyExhaustedUntil || tNow < rateLimitedUntil) {
         throw new OpenDotaRateLimitError();
       }
 
@@ -157,13 +272,31 @@ async function fetchOpenDota<T>(
         signal: controller.signal,
       });
 
-      const remainingMin = Number(res.headers.get('x-rate-limit-remaining-minute'));
-      if (Number.isFinite(remainingMin) && remainingMin <= 2) {
-        rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + 15000);
+      const remMinHeader = res.headers.get('x-rate-limit-remaining-minute');
+      if (remMinHeader !== null) {
+        const remainingMin = Number(remMinHeader);
+        if (Number.isFinite(remainingMin) && remainingMin <= 2) {
+          rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + 20000);
+        }
+      }
+
+      const remDayHeader = res.headers.get('x-rate-limit-remaining-day');
+      if (remDayHeader !== null) {
+        const remainingDay = Number(remDayHeader);
+        if (Number.isFinite(remainingDay)) {
+          openDotaRemainingDay = remainingDay;
+          if (remainingDay <= 0) {
+            openDotaDailyExhaustedUntil = Date.now() + 30 * 60 * 1000;
+          }
+        }
       }
 
       if (res.status === 429) {
-        rateLimitedUntil = Date.now() + 25000;
+        if (openDotaRemainingDay !== null && openDotaRemainingDay <= 5) {
+          openDotaDailyExhaustedUntil = Date.now() + 30 * 60 * 1000;
+          throw new OpenDotaRateLimitError('OpenDota daily API quota exhausted');
+        }
+        rateLimitedUntil = Date.now() + 45000;
         throw new OpenDotaRateLimitError();
       }
 
@@ -455,14 +588,31 @@ async function startServer() {
     proPlayerNames: Record<number, string>;
     matches: ProMatchRecord[];
   }> => {
-    const [rawHeroes, rawTeams, proPlayerNames, patchTable] = await Promise.all([
-      fetchOpenDota<Array<Record<string, unknown>>>('/heroStats', {}, 60 * 60 * 1000),
-      fetchOpenDota<Array<Record<string, unknown>>>('/teams', {}, 30 * 60 * 1000),
-      fetchProPlayerMap(),
-      fetchPatchTable(),
-    ]);
+    const diskCache = await readBootstrapDiskCache();
+    const diskCacheFresh =
+      diskCache !== null &&
+      Date.now() - diskCache.savedAt < 6 * 60 * 60 * 1000 &&
+      diskCache.matches.length >= Math.min(limit, 350);
 
-    const matches = await fetchTrainingMatches(limit, proPlayerNames, forceRefresh, patchTable);
+    // Serve fresh disk cache on startup/normal boots with 0 OpenDota API calls
+    if (!forceRefresh && diskCacheFresh && diskCache) {
+      return {
+        heroes: diskCache.heroes,
+        teams: diskCache.teams,
+        proPlayerNames: diskCache.proPlayerNames,
+        matches: diskCache.matches.slice(0, limit),
+      };
+    }
+
+    try {
+      const [rawHeroes, rawTeams, proPlayerNames, patchTable] = await Promise.all([
+        fetchOpenDota<Array<Record<string, unknown>>>('/heroStats', {}, 6 * 60 * 60 * 1000),
+        fetchOpenDota<Array<Record<string, unknown>>>('/teams', {}, 2 * 60 * 60 * 1000),
+        fetchProPlayerMap(),
+        fetchPatchTable(),
+      ]);
+
+      const matches = await fetchTrainingMatches(limit, proPlayerNames, forceRefresh, patchTable);
 
     const heroes: HeroStat[] = (Array.isArray(rawHeroes) ? rawHeroes : [])
       .filter((h) => typeof h.id === 'number' && typeof h.localized_name === 'string')
@@ -555,12 +705,34 @@ async function startServer() {
       }
     }
 
-    return {
-      heroes,
-      teams,
-      proPlayerNames: relevantPlayerNames,
-      matches,
-    };
+      const result = {
+        heroes,
+        teams,
+        proPlayerNames: relevantPlayerNames,
+        matches,
+      };
+      if (matches.length >= 200) {
+        void writeBootstrapDiskCache({
+          savedAt: Date.now(),
+          ...result,
+        });
+      }
+      return result;
+    } catch (err) {
+      if (diskCache && diskCache.matches.length >= 40) {
+        console.warn(
+          '[OpenDota] Live bootstrap failed/rate-limited; falling back to persisted disk cache:',
+          err instanceof Error ? err.message : err
+        );
+        return {
+          heroes: diskCache.heroes,
+          teams: diskCache.teams,
+          proPlayerNames: diskCache.proPlayerNames,
+          matches: diskCache.matches.slice(0, limit),
+        };
+      }
+      throw err;
+    }
   };
 
   // 1. Bootstrap endpoint: heroes, active pro teams, pro player names, and training matches
@@ -1478,12 +1650,17 @@ async function startServer() {
   };
 
   const getMergedLiveMatches = async (forceRefresh: boolean): Promise<LiveOpenDotaMatch[]> => {
-    // Build fast team-name -> OpenDota team_id lookup from cached /teams
-    const cachedTeams = await fetchOpenDota<Array<Record<string, unknown>>>(
-      '/teams',
-      {},
-      60 * 60 * 1000
-    ).catch(() => [] as Array<Record<string, unknown>>);
+    // Build fast team-name -> OpenDota team_id lookup from 2h cache or disk cache (0 extra calls)
+    const diskBootstrap = await readBootstrapDiskCache();
+    const cachedTeams =
+      diskBootstrap && diskBootstrap.teams.length > 0
+        ? (diskBootstrap.teams as unknown as Array<Record<string, unknown>>)
+        : await fetchOpenDota<Array<Record<string, unknown>>>(
+            '/teams',
+            {},
+            2 * 60 * 60 * 1000
+          ).catch(() => [] as Array<Record<string, unknown>>);
+
     const teamNameToId = new Map<string, number>();
     for (const t of Array.isArray(cachedTeams) ? cachedTeams.slice(0, 600) : []) {
       const id = Number(t.team_id) || 0;
@@ -1496,20 +1673,32 @@ async function startServer() {
       if (tag && !teamNameToId.has(tag.toLowerCase())) teamNameToId.set(tag.toLowerCase(), id);
     }
 
+    // Quota-safe live polling:
+    // - Hawk.live is our primary 15s pro draft feed (0 OpenDota quota cost!)
+    // - OpenDota /live is cached 90s and skipped when daily quota is low (<25 remaining)
+    // - OpenDota /proMatches is cached 5 minutes (NEVER force-refreshed on 15s scans!)
+    const quota = getOpenDotaQuotaStatus();
+    const allowOpenDotaPoll =
+      !quota.rateLimited && (quota.remainingDay === null || quota.remainingDay > 25);
+
     const [hawkMatches, rawOd, recentPro] = await Promise.all([
       fetchHawkLiveMatches(forceRefresh, teamNameToId),
-      fetchOpenDota<Array<Record<string, unknown>>>(
-        '/live',
-        {},
-        15 * 1000,
-        forceRefresh
-      ).catch(() => [] as Array<Record<string, unknown>>),
-      fetchOpenDota<Array<Record<string, unknown>>>(
-        '/proMatches',
-        {},
-        60 * 1000,
-        forceRefresh
-      ).catch(() => [] as Array<Record<string, unknown>>),
+      allowOpenDotaPoll
+        ? fetchOpenDota<Array<Record<string, unknown>>>(
+            '/live',
+            {},
+            90 * 1000,
+            false
+          ).catch(() => [] as Array<Record<string, unknown>>)
+        : Promise.resolve([] as Array<Record<string, unknown>>),
+      allowOpenDotaPoll
+        ? fetchOpenDota<Array<Record<string, unknown>>>(
+            '/proMatches',
+            {},
+            5 * 60 * 1000,
+            false
+          ).catch(() => [] as Array<Record<string, unknown>>)
+        : Promise.resolve([] as Array<Record<string, unknown>>),
     ]);
 
     const finishedIds = new Set<string>(
@@ -1832,6 +2021,21 @@ async function startServer() {
                 marketType = 'map';
               }
 
+              const feeSchedule =
+                m.feeSchedule && typeof m.feeSchedule === 'object'
+                  ? (m.feeSchedule as Record<string, unknown>)
+                  : null;
+              const feesEnabled = m.feesEnabled !== false;
+              const takerFeeRate = !feesEnabled
+                ? 0
+                : typeof feeSchedule?.rate === 'number' && Number.isFinite(feeSchedule.rate)
+                ? feeSchedule.rate
+                : 0.05;
+              const feeExponent =
+                typeof feeSchedule?.exponent === 'number' && Number.isFinite(feeSchedule.exponent)
+                  ? feeSchedule.exponent
+                  : 1;
+
               return {
                 id: String(m.id || ''),
                 question: String(m.question || ev.title || ''),
@@ -1848,6 +2052,8 @@ async function startServer() {
                 volume: Number(m.volumeNum) || 0,
                 liquidity: Number(m.liquidityNum) || 0,
                 gameStartTime: typeof m.gameStartTime === 'string' ? m.gameStartTime : null,
+                takerFeeRate,
+                feeExponent,
               };
             })
             .filter((m): m is NonNullable<typeof m> => m !== null)
@@ -2460,6 +2666,77 @@ async function startServer() {
     }
   });
 
+  // Polymarket direct market resolution helper (0 OpenDota calls required!)
+  const fetchPolymarketMarketResolution = async (
+    marketId: string
+  ): Promise<{
+    resolved: boolean;
+    outcome0Won: boolean | null;
+    closed: boolean;
+    umaResolutionStatus: string | null;
+  }> => {
+    const cleanId = String(marketId || '').trim();
+    if (!/^[0-9]{1,24}$/.test(cleanId)) {
+      return { resolved: false, outcome0Won: null, closed: false, umaResolutionStatus: null };
+    }
+    const cacheKey = `__pm_res_${cleanId}`;
+    const cached = getCached<{
+      resolved: boolean;
+      outcome0Won: boolean | null;
+      closed: boolean;
+      umaResolutionStatus: string | null;
+    }>(cacheKey);
+    if (cached) return cached;
+
+    try {
+      const res = await fetch(`${POLYMARKET_GAMMA_URL}/markets/${encodeURIComponent(cleanId)}`, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'AegisQuant-ForwardWorker/1.0',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!res.ok) {
+        return { resolved: false, outcome0Won: null, closed: false, umaResolutionStatus: null };
+      }
+      const md = (await res.json()) as Record<string, unknown>;
+      const closed = md.closed === true;
+      const umaResolutionStatus =
+        typeof md.umaResolutionStatus === 'string' ? md.umaResolutionStatus : null;
+
+      let priceArr: number[] = [];
+      if (Array.isArray(md.outcomePrices)) {
+        priceArr = md.outcomePrices.map((v) => Number(v));
+      } else if (typeof md.outcomePrices === 'string') {
+        try {
+          const parsed = JSON.parse(md.outcomePrices);
+          if (Array.isArray(parsed)) priceArr = parsed.map((v) => Number(v));
+        } catch {
+          priceArr = [];
+        }
+      }
+
+      const p0 = priceArr[0];
+      const p1 = priceArr[1];
+      const isOfficiallyResolved =
+        (closed || umaResolutionStatus === 'resolved') &&
+        Number.isFinite(p0) &&
+        Number.isFinite(p1) &&
+        ((p0 >= 0.99 && p1 <= 0.01) || (p1 >= 0.99 && p0 <= 0.01));
+
+      const result = {
+        resolved: isOfficiallyResolved,
+        outcome0Won: isOfficiallyResolved ? p0 >= 0.99 : null,
+        closed,
+        umaResolutionStatus,
+      };
+      setCached(cacheKey, result, isOfficiallyResolved ? 24 * 60 * 60 * 1000 : 30 * 1000);
+      return result;
+    } catch {
+      return { resolved: false, outcome0Won: null, closed: false, umaResolutionStatus: null };
+    }
+  };
+
   // 12. 24/7 Headless Pick-10 Forward-Test Logger & Auto-Settler API
   const forwardWorker = new ForwardLedgerWorker({
     fetchBootstrapCore: async (limit, forceRefresh) => {
@@ -2476,6 +2753,9 @@ async function startServer() {
       const payload = await getLivePolymarketDota2Events(forceRefresh);
       return payload.events;
     },
+    fetchPolymarketMarketResolution,
+    getOpenDotaQuotaStatus,
+    isAdminProtected: isAdminConfigured,
   });
 
   app.get('/api/forward-ledger', async (_req: Request, res: Response) => {
@@ -2489,7 +2769,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/forward-ledger/scan', async (_req: Request, res: Response) => {
+  app.post('/api/forward-ledger/scan', requireAdminIfConfigured, async (_req: Request, res: Response) => {
     try {
       const scanResult = await forwardWorker.scanLiveDraftsOnce();
       const ledger = await forwardWorker.getLedgerResponse();
@@ -2500,7 +2780,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/forward-ledger/settle', async (_req: Request, res: Response) => {
+  app.post('/api/forward-ledger/settle', requireAdminIfConfigured, async (_req: Request, res: Response) => {
     try {
       const settleResult = await forwardWorker.settlePendingEntriesOnce();
       const ledger = await forwardWorker.getLedgerResponse();
@@ -2511,7 +2791,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/forward-ledger/retrain', async (req: Request, res: Response) => {
+  app.post('/api/forward-ledger/retrain', requireAdminIfConfigured, async (req: Request, res: Response) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
       const force = body.force === true;
@@ -2525,7 +2805,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/forward-ledger/config', async (req: Request, res: Response) => {
+  app.post('/api/forward-ledger/config', requireAdminIfConfigured, async (req: Request, res: Response) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
       const patch: Record<string, unknown> = {};
@@ -2650,9 +2930,23 @@ async function startServer() {
           ? body.direTeamId
           : null;
 
-      const bankrollRaw = typeof body.bankrollUsd === 'number' && Number.isFinite(body.bankrollUsd)
-        ? Math.max(10, Math.min(1_000_000, body.bankrollUsd))
-        : undefined;
+      const bankrollRaw =
+        typeof body.bankrollUsd === 'number' && Number.isFinite(body.bankrollUsd)
+          ? Math.max(10, Math.min(1_000_000, body.bankrollUsd))
+          : undefined;
+
+      const takerFeeRate =
+        typeof body.takerFeeRate === 'number' && Number.isFinite(body.takerFeeRate)
+          ? Math.max(0, Math.min(0.25, body.takerFeeRate))
+          : undefined;
+      const feeExponent =
+        typeof body.feeExponent === 'number' && Number.isFinite(body.feeExponent)
+          ? Math.max(0.5, Math.min(3, body.feeExponent))
+          : undefined;
+      const gameTime =
+        typeof body.gameTime === 'number' && Number.isFinite(body.gameTime)
+          ? Math.max(0, Math.min(36000, Math.round(body.gameTime)))
+          : undefined;
 
       const evaluation = await forwardWorker.evaluateGameDetail({
         radiantTeamId,
@@ -2672,7 +2966,12 @@ async function startServer() {
         radBestAsk: sanitizeNullablePrice(body.radBestAsk),
         direBestBid: sanitizeNullablePrice(body.direBestBid),
         direBestAsk: sanitizeNullablePrice(body.direBestAsk),
+        takerFeeRate,
+        feeExponent,
         bankrollUsd: bankrollRaw,
+        isLive: body.isLive === true,
+        isCustomDraft: body.isCustomDraft === true,
+        gameTime,
       });
 
       res.setHeader('Cache-Control', 'no-store');

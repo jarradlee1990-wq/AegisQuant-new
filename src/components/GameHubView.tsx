@@ -294,6 +294,11 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
         radBestAsk: selectedLive.radBestAsk,
         direBestBid: selectedLive.direBestBid,
         direBestAsk: selectedLive.direBestAsk,
+        takerFeeRate: selectedLive.takerFeeRate,
+        feeExponent: selectedLive.feeExponent,
+        isLive: true,
+        isCustomDraft: hasCustomDraft,
+        gameTime: selectedLive.gameTime,
         bankrollUsd,
       };
     }
@@ -330,6 +335,10 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
         radBestAsk,
         direBestBid,
         direBestAsk,
+        takerFeeRate: mkt?.takerFeeRate,
+        feeExponent: mkt?.feeExponent,
+        isLive: false,
+        isCustomDraft: hasCustomDraft,
         bankrollUsd,
       };
     }
@@ -342,6 +351,7 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
     swappedSides,
     activeRadHeroes,
     activeDireHeroes,
+    hasCustomDraft,
     bankrollUsd,
   ]);
 
@@ -462,12 +472,13 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
   const pickedCount =
     activeRadHeroes.filter((id) => id > 0).length + activeDireHeroes.filter((id) => id > 0).length;
 
-  const verdictTone =
-    evaluation?.recommendation === 'Buy Radiant'
-      ? 'text-emerald-400'
-      : evaluation?.recommendation === 'Buy Dire'
-      ? 'text-rose-400'
-      : 'text-slate-300';
+  const verdictTone = !evaluation?.isTradeableSignal
+    ? 'text-slate-400'
+    : evaluation.recommendation === 'Buy Radiant'
+    ? 'text-emerald-400'
+    : evaluation.recommendation === 'Buy Dire'
+    ? 'text-rose-400'
+    : 'text-slate-300';
 
   return (
     <div className="space-y-4">
@@ -971,17 +982,24 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
                     <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-800">
                       {/* Verdict & Sizing */}
                       <div className="p-4 space-y-1.5">
-                        <div className="text-[11px] uppercase tracking-wider text-slate-400">
-                          Execution Signal
+                        <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-400">
+                          <span>Execution Signal</span>
+                          <span className="font-mono text-slate-500 normal-case">
+                            Fee {(evaluation.takerFeeRate * 100).toFixed(0)}%·p(1-p)
+                          </span>
                         </div>
                         <div className={`text-base font-bold ${verdictTone}`}>
-                          {evaluation.recommendation}
+                          {!evaluation.isTradeableSignal
+                            ? 'Display Only'
+                            : evaluation.recommendation}
                         </div>
                         <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs font-mono tabular-nums pt-1">
-                          <span className="text-slate-500">Best EV</span>
+                          <span className="text-slate-500">Net EV (after fee)</span>
                           <span
                             className={`text-right ${
-                              evaluation.bestEvPct > 0 ? 'text-emerald-400' : 'text-slate-300'
+                              evaluation.isTradeableSignal && evaluation.bestEvPct > 0
+                                ? 'text-emerald-400'
+                                : 'text-slate-300'
                             }`}
                           >
                             {fmtSignedPct(evaluation.bestEvPct)}
@@ -992,8 +1010,16 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
                             {fmtSignedPct(evaluation.direEdgePct)}
                           </span>
                           <span className="text-slate-500">0.25x Kelly</span>
-                          <span className="text-right text-amber-300">
-                            {evaluation.recommendedStakeUsd > 0
+                          <span
+                            className={`text-right ${
+                              evaluation.recommendedStakeUsd > 0
+                                ? 'text-amber-300'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {!evaluation.isTradeableSignal
+                              ? '$0 (Display Only)'
+                              : evaluation.recommendedStakeUsd > 0
                               ? `$${evaluation.recommendedStakeUsd.toFixed(0)} (${Math.max(
                                   evaluation.radiantKellyPct,
                                   evaluation.direKellyPct
@@ -1001,9 +1027,9 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
                               : '$0 (Pass)'}
                           </span>
                         </div>
-                        {evaluation.passReason && (
-                          <div className="text-[11px] text-slate-500 pt-1 leading-snug">
-                            {evaluation.passReason}
+                        {(evaluation.displayOnlyReason || evaluation.passReason) && (
+                          <div className="text-[11px] text-slate-400 pt-1 leading-snug">
+                            {evaluation.displayOnlyReason || evaluation.passReason}
                           </div>
                         )}
                       </div>

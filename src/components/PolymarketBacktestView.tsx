@@ -997,40 +997,54 @@ export function PolymarketBacktestView({
       {simulation && simulation.matchedMaps > 0 ? (
         <>
           {/* Real-Money Readiness Benchmark Banner */}
-          <section
-            className={`rounded-lg p-4 border flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
-              beatsMarketBrier
-                ? 'bg-emerald-950/25 border-emerald-800/60'
-                : 'bg-amber-950/25 border-amber-800/60'
-            }`}
-          >
-            <div className="flex items-start gap-3">
-              {beatsMarketBrier ? (
-                <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-              ) : (
-                <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-              )}
-              <div>
-                <div className="text-sm font-semibold text-slate-100">
-                  {beatsMarketBrier
-                    ? `Positive Out-of-Sample Skill & P&L on ${runLeague}`
-                    : `Market Efficiency Warning — ${runLeague}`}
+          {(() => {
+            const isSmallSample = simulation.matchedMaps < 150;
+            const showGreenBanner = !isSmallSample && beatsMarketBrier;
+            return (
+              <section
+                className={`rounded-lg p-4 border flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
+                  showGreenBanner
+                    ? 'bg-emerald-950/25 border-emerald-800/60'
+                    : isSmallSample
+                    ? 'bg-slate-900/70 border-slate-700'
+                    : 'bg-amber-950/25 border-amber-800/60'
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  {showGreenBanner ? (
+                    <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <ShieldAlert
+                      className={`w-5 h-5 shrink-0 mt-0.5 ${
+                        isSmallSample ? 'text-slate-400' : 'text-amber-400'
+                      }`}
+                    />
+                  )}
+                  <div>
+                    <div className="text-sm font-semibold text-slate-100">
+                      {isSmallSample
+                        ? `Small Sample (${simulation.matchedMaps} maps) — Insufficient Statistical Power on ${runLeague}`
+                        : beatsMarketBrier
+                        ? `Positive Out-of-Sample Skill & P&L on ${runLeague}`
+                        : `Market Efficiency Warning — ${runLeague}`}
+                    </div>
+                    <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
+                      Walk-forward refit up to <strong className="font-mono">{trainCountUsed}</strong> post-burn-in prior maps (T ={' '}
+                      <strong className="font-mono">{calibrationTempUsed.toFixed(2)}</strong> · Final β_draft ={' '}
+                      <strong className="font-mono">{simulation.finalLearnedBeta.toFixed(2)}</strong>). Evaluated on{' '}
+                      <strong className="font-mono">{simulation.matchedMaps}</strong> priced maps after{' '}
+                      <strong className="font-mono">+{spreadCents}¢</strong> spread and{' '}
+                      <strong className="font-mono">{takerFeePct.toFixed(1)}%</strong> taker friction.{' '}
+                      {isSmallSample
+                        ? 'Fewer than 150 maps is too noisy to judge edge vs market — pool all events or rely on the 24/7 live forward ledger.'
+                        : beatsMarketBrier
+                        ? simulation.stats.brierPValue <= 0.1
+                          ? 'Paired bootstrap confirms Brier improvement over power-devigged Polymarket closing prices.'
+                          : 'Positive Brier Skill Score and bankroll growth, though check bootstrap p-value before scaling stakes.'
+                        : 'Power-devigged Polymarket closing lines beat or tied the model on this sample. Pool multiple Tier-1 events or tighten EV/uncertainty guardrails before deploying capital.'}
+                    </p>
+                  </div>
                 </div>
-                <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
-                  Walk-forward refit up to <strong className="font-mono">{trainCountUsed}</strong> post-burn-in prior maps (T ={' '}
-                  <strong className="font-mono">{calibrationTempUsed.toFixed(2)}</strong> · Final β_draft ={' '}
-                  <strong className="font-mono">{simulation.finalLearnedBeta.toFixed(2)}</strong>). Evaluated on{' '}
-                  <strong className="font-mono">{simulation.matchedMaps}</strong> priced maps after{' '}
-                  <strong className="font-mono">+{spreadCents}¢</strong> spread and{' '}
-                  <strong className="font-mono">{takerFeePct.toFixed(1)}%</strong> taker friction.{' '}
-                  {beatsMarketBrier
-                    ? simulation.stats.brierPValue <= 0.1
-                      ? 'Paired bootstrap confirms Brier improvement over power-devigged Polymarket closing prices.'
-                      : 'Positive Brier Skill Score and bankroll growth, though sample size is still small (check bootstrap p-value before scaling stakes).'
-                    : 'Power-devigged Polymarket closing lines beat or tied the model on this sample. Pool multiple Tier-1 events or tighten EV/uncertainty guardrails before deploying capital.'}
-                </p>
-              </div>
-            </div>
 
             <div className="flex items-center gap-5 shrink-0 font-mono tabular-nums text-xs border-t lg:border-t-0 lg:border-l border-slate-800 pt-3 lg:pt-0 lg:pl-5">
               <div>
@@ -1061,6 +1075,8 @@ export function PolymarketBacktestView({
               </div>
             </div>
           </section>
+            );
+          })()}
 
           {/* 4-Column Quantitative Statistical Significance Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

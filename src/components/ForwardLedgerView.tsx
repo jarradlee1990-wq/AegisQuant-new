@@ -26,6 +26,8 @@ import {
 } from 'recharts';
 import {
   fetchForwardLedger,
+  getStoredAdminToken,
+  setStoredAdminToken,
   triggerForwardRetrain,
   triggerForwardScan,
   triggerForwardSettle,
@@ -41,7 +43,8 @@ interface ForwardLedgerViewProps {
 }
 
 const AWS_RUNBOOK_SNIPPET = `# 1. Launch Ubuntu 24.04 EC2 (t3.small) in AWS eu-west-2 (London)
-#    Security Group: allow SSH (22) + TCP 3000 (or reverse-proxy 443 via Caddy/Nginx)
+#    Security Group: allow SSH (22) from YOUR IP only; restrict TCP 3000 to YOUR IP
+#    (or tunnel locally with: ssh -L 3000:127.0.0.1:3000 ubuntu@<EC2_IP>)
 
 # 2. Install Node.js 22 + PM2
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
@@ -52,7 +55,8 @@ sudo npm install -g pm2
 npm install --legacy-peer-deps
 npm run build
 
-# 4. Optional: add OPENDOTA_API_KEY in .env for higher rate limits
+# 4. Protect control endpoints with a strong ADMIN_TOKEN (+ optional OpenDota key)
+echo "ADMIN_TOKEN=$(openssl rand -hex 24)" >> .env
 # echo "OPENDOTA_API_KEY=your_key" >> .env
 
 # 5. Start 24/7 server + headless Pick-10 worker & survive reboots
@@ -60,8 +64,8 @@ NODE_ENV=production PORT=3000 pm2 start npm --name aegis-quant -- start
 pm2 save
 pm2 startup
 
-# Persistent ledger file stored atomically at:
-# ./data/forward-ledger.json  (export anytime via GET /api/forward-ledger/export.csv)`;
+# Persistent ledger & OpenDota disk cache stored atomically at:
+# ./data/forward-ledger.json  and  ./data/opendota-cache.json`;
 
 function formatTimestamp(ms: number | null): string {
   if (!ms) return '—';
@@ -132,6 +136,7 @@ export function ForwardLedgerView({
   const [showAwsGuide, setShowAwsGuide] = useState(false);
   const [copiedAws, setCopiedAws] = useState(false);
   const [chartMode, setChartMode] = useState<'pnl' | 'bankroll'>('pnl');
+  const [adminTokenInput, setAdminTokenInput] = useState(() => getStoredAdminToken());
 
   const applyLedgerUpdate = useCallback(
     (data: ForwardLedgerResponse, syncInputs = false) => {
@@ -201,8 +206,8 @@ export function ForwardLedgerView({
       applyLedgerUpdate(res.ledger);
       setStatusMessage(
         res.settledNow > 0 || res.voidedNow > 0
-          ? `Settled ${res.settledNow} map${res.settledNow === 1 ? '' : 's'}${res.voidedNow > 0 ? `, voided ${res.voidedNow}` : ''}.`
-          : 'Settlement check complete: no pending maps have finished on OpenDota yet.'
+          ? `Settled ${res.settledNow} map${res.settledNow === 1 ? '' : 's'} via Polymarket/OpenDota${res.voidedNow > 0 ? `, voided ${res.voidedNow}` : ''}.`
+          : 'Settlement check complete: no pending markets have resolved on Polymarket yet.'
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Settlement check failed.');
@@ -403,6 +408,22 @@ export function ForwardLedgerView({
               <span className="font-mono tabular-nums">
                 Last scan {formatTimestamp(runtime?.lastScanAt ?? null)}
               </span>
+              {runtime?.openDotaRateLimited ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-amber-400 font-mono">
+                    OpenDota quota limited (Hawk + Polymarket active)
+                  </span>
+                </>
+              ) : runtime?.openDotaRemainingDay !== null &&
+                runtime?.openDotaRemainingDay !== undefined ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-slate-500">
+                    OpenDota {runtime.openDotaRemainingDay}/day left
+                  </span>
+                </>
+              ) : null}
             </div>
             {runtime?.lastScanNote && (
               <p className="text-xs text-slate-400">{runtime.lastScanNote}</p>
@@ -520,6 +541,21 @@ export function ForwardLedgerView({
             >
               Apply
             </button>
+            {runtime?.adminProtected && (
+              <label className="flex items-center gap-1.5 text-slate-400 border-l border-slate-800 pl-3">
+                <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <input
+                  type="password"
+                  placeholder="Admin token"
+                  value={adminTokenInput}
+                  onChange={(e) => {
+                    setAdminTokenInput(e.target.value);
+                    setStoredAdminToken(e.target.value);
+                  }}
+                  className="w-28 px-2 py-1 bg-[#0B0F17] border border-slate-700 rounded text-slate-100 font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </label>
+            )}
           </div>
         </div>
       </section>
@@ -716,9 +752,8 @@ export function ForwardLedgerView({
                   </span>
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Compounding paper PnL across all Pick-10 bets recommended by the model (EV ≥{' '}
-                  {ledger.config.minEvPct.toFixed(1)}%, {ledger.config.kellyMultiplier}x Kelly, max{' '}
-                  {ledger.config.maxStakePct}% stake) filled at live Polymarket CLOB asks
+                  Compounding paper PnL across Pick-10 bets (EV ≥ {ledger.config.minEvPct.toFixed(1)}%,{' '}
+                  {ledger.config.kellyMultiplier}x Kelly, max {ledger.config.maxStakePct}% stake) net of live Polymarket CLOB spread &amp; 5%·p(1-p) taker fees
                 </p>
               </div>
 
@@ -910,7 +945,7 @@ export function ForwardLedgerView({
                   </span>
                 ) : (
                   <span className="font-sans text-slate-400">
-                    Baseline initialized at {formatUsd(startBankroll)} — settled recommended bets will plot automatically as maps conclude on OpenDota.
+                    Baseline initialized at {formatUsd(startBankroll)} — settled recommended bets will plot automatically as Polymarket markets resolve.
                   </span>
                 )}
               </div>
@@ -978,7 +1013,7 @@ export function ForwardLedgerView({
             <p className="text-xs text-slate-400 max-w-xl mx-auto leading-relaxed">
               {ledger && ledger.entries.length > 0
                 ? 'Try switching back to All or clearing the search filter.'
-                : 'The headless server worker polls live pro drafts every 15 seconds. The instant a Polymarket-listed map hits 10/10 drafted heroes before the 2-minute mark, it snapshots the real CLOB L2 orderbook (best ask, bid, depth, and VWAP), logs the model fair price to disk, sizes bets dynamically off your compounding bankroll, and settles automatically once the match finishes on OpenDota.'}
+                : 'The headless server worker polls live pro drafts every 15 seconds via Hawk.live. The instant a Polymarket-listed map hits 10/10 drafted heroes before the 2-minute mark, it snapshots the live CLOB L2 orderbook, logs model fair value anchored on L2 midpoints net of Polymarket taker fees, sizes bets dynamically off your bankroll, and settles directly from Polymarket market resolutions.'}
             </p>
             {(!ledger || ledger.entries.length === 0) && (
               <div className="pt-2">
@@ -1125,7 +1160,14 @@ export function ForwardLedgerView({
                             </div>
                             <div className="text-[11px] text-slate-500 mt-0.5">
                               Bal {formatUsd(entry.bankrollAfter)}
-                              {entry.settledMatchId ? ` · #${entry.settledMatchId}` : ''}
+                              {typeof entry.feeUsd === 'number' && entry.feeUsd > 0
+                                ? ` · Fee ${formatUsd(entry.feeUsd)}`
+                                : ''}
+                              {entry.settlementMethod === 'polymarket-resolution'
+                                ? ' · Polymarket'
+                                : entry.settledMatchId
+                                ? ` · OD #${entry.settledMatchId}`
+                                : ''}
                             </div>
                           </>
                         )}

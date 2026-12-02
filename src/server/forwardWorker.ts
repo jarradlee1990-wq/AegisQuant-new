@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   computeBacktestStatisticalDiagnostics,
+  computePolymarketEffectiveCost,
   DEFAULT_RISK_SETTINGS,
   evaluatePolymarketOdds,
   findMatchingPolymarketEvent,
@@ -62,6 +63,14 @@ export interface ForwardWorkerDeps {
   fetchMatchById: (matchId: number) => Promise<ProMatchRecord | null>;
   fetchLiveMatches: (forceRefresh: boolean) => Promise<LiveOpenDotaMatch[]>;
   fetchPolymarketEvents: (forceRefresh: boolean) => Promise<PolymarketEvent[]>;
+  fetchPolymarketMarketResolution: (marketId: string) => Promise<{
+    resolved: boolean;
+    outcome0Won: boolean | null;
+    closed: boolean;
+    umaResolutionStatus: string | null;
+  }>;
+  getOpenDotaQuotaStatus: () => { remainingDay: number | null; rateLimited: boolean };
+  isAdminProtected: () => boolean;
 }
 
 interface ParsedBookLevel {
@@ -71,7 +80,7 @@ interface ParsedBookLevel {
 
 const DEFAULT_CONFIG: ForwardLedgerConfig = {
   enabled: true,
-  freezeModel: false,
+  freezeModel: true, // Freeze weights by default for clean untouched OOS forward-testing
   startingBankroll: 1000,
   pollIntervalSec: 15,
   retrainIntervalHours: 6,
@@ -93,35 +102,58 @@ function computeVwapFromAsks(
   asks: ParsedBookLevel[],
   targetUsd: number,
   fallbackAsk: number
-): { vwapAsk: number; levelsUsed: number } {
+): { vwapAsk: number; levelsUsed: number; filledFully: boolean; totalAvailableUsd: number } {
   if (asks.length === 0) {
-    return { vwapAsk: fallbackAsk, levelsUsed: 0 };
+    return { vwapAsk: fallbackAsk, levelsUsed: 0, filledFully: false, totalAvailableUsd: 0 };
   }
   const desiredUsd = Math.max(1, targetUsd);
   let remainingUsd = desiredUsd;
   let totalShares = 0;
   let totalSpent = 0;
   let levelsUsed = 0;
+  let totalAvailableUsd = 0;
 
   for (const lvl of asks) {
-    if (remainingUsd <= 1e-6) break;
     const levelUsd = lvl.price * lvl.size;
     if (levelUsd <= 0) continue;
-    levelsUsed++;
-    const takeUsd = Math.min(remainingUsd, levelUsd);
-    totalSpent += takeUsd;
-    totalShares += takeUsd / lvl.price;
-    remainingUsd -= takeUsd;
+    totalAvailableUsd += levelUsd;
+    if (remainingUsd > 1e-6) {
+      levelsUsed++;
+      const takeUsd = Math.min(remainingUsd, levelUsd);
+      totalSpent += takeUsd;
+      totalShares += takeUsd / lvl.price;
+      remainingUsd -= takeUsd;
+    }
   }
 
-  if (remainingUsd > 1e-6 && asks.length > 0) {
-    const worstPrice = Math.min(0.99, asks[asks.length - 1].price + 0.01);
-    totalSpent += remainingUsd;
-    totalShares += remainingUsd / worstPrice;
-  }
-
+  // Never fabricate liquidity past the visible orderbook!
+  const filledFully = remainingUsd <= 1e-4;
   const vwap = totalShares > 0 ? clampNumber(totalSpent / totalShares, 0.01, 0.99) : fallbackAsk;
-  return { vwapAsk: roundTo(vwap, 4), levelsUsed };
+  return {
+    vwapAsk: roundTo(vwap, 4),
+    levelsUsed,
+    filledFully,
+    totalAvailableUsd: roundTo(totalAvailableUsd, 2),
+  };
+}
+
+function computeCleanL2MidpointRad(
+  radBook: ForwardOrderbookSideSnapshot,
+  direBook: ForwardOrderbookSideSnapshot,
+  fallbackMidRad: number
+): number {
+  const mids: number[] = [];
+  if (radBook.source === 'clob-l2' && radBook.bestBid !== null) {
+    mids.push((radBook.bestBid + radBook.bestAsk) / 2);
+  }
+  if (direBook.source === 'clob-l2' && direBook.bestBid !== null) {
+    mids.push(1 - (direBook.bestBid + direBook.bestAsk) / 2);
+  }
+  if (mids.length > 0) {
+    const avg = mids.reduce((a, b) => a + b, 0) / mids.length;
+    return roundTo(clampNumber(avg, 0.01, 0.99), 4);
+  }
+  return roundTo(clampNumber(fallbackMidRad, 0.01, 0.99), 4);
 }
 
 async function fetchClobOrderbookSide(
@@ -220,7 +252,11 @@ async function fetchClobOrderbookSide(
       }
     }
 
-    const { vwapAsk, levelsUsed } = computeVwapFromAsks(parsedAsks, targetUsd, bestAsk);
+    const { vwapAsk, levelsUsed, filledFully, totalAvailableUsd } = computeVwapFromAsks(
+      parsedAsks,
+      targetUsd,
+      bestAsk
+    );
 
     return {
       snapshot: {
@@ -229,8 +265,10 @@ async function fetchClobOrderbookSide(
         bestAsk,
         topAskSizeUsd,
         askDepth1cUsd: roundTo(depth1c, 2),
+        totalAskDepthUsd: totalAvailableUsd,
         vwapAsk,
         levelsUsed,
+        filledFully,
         source: 'clob-l2',
       },
       rawAsks: parsedAsks,
@@ -243,8 +281,10 @@ async function fetchClobOrderbookSide(
         bestAsk: defaultAsk,
         topAskSizeUsd: null,
         askDepth1cUsd: null,
+        totalAskDepthUsd: 0,
         vwapAsk: defaultAsk,
         levelsUsed: 0,
+        filledFully: false,
         source: fallbackSource,
       },
       rawAsks: [],
@@ -409,11 +449,11 @@ export class ForwardLedgerWorker {
     const settledObs = this.entries
       .filter((e) => e.status === 'settled' && e.actualRadiantWin !== null)
       .map((e) => ({
-        marketMidRad: e.marketMidRad,
+        marketMidRad: e.l2MidRad ?? e.marketMidRad,
         draftResidualLogit: e.draftResidualLogit,
         radiantWin: e.actualRadiantWin ? 1 : 0,
       }));
-    this.modelState.learnedBeta = fitWalkForwardDraftBeta(settledObs, 1.0, 2.5);
+    this.modelState.learnedBeta = fitWalkForwardDraftBeta(settledObs, 0.35, 5.0);
   }
 
   private recomputeBankrollLedger(): void {
@@ -422,14 +462,33 @@ export class ForwardLedgerWorker {
 
     for (const entry of sorted) {
       entry.bankrollBefore = roundTo(bankroll, 2);
+      const chosenBook = entry.pickSide === 'Dire' ? entry.direBook : entry.radiantBook;
+      const capUsd =
+        chosenBook && typeof chosenBook.totalAskDepthUsd === 'number' && chosenBook.totalAskDepthUsd > 0
+          ? chosenBook.totalAskDepthUsd
+          : Infinity;
+      const feeRate =
+        typeof entry.takerFeeRate === 'number' && Number.isFinite(entry.takerFeeRate)
+          ? entry.takerFeeRate
+          : DEFAULT_RISK_SETTINGS.takerFeeRate ?? 0.05;
+      const feeExp =
+        typeof entry.feeExponent === 'number' && Number.isFinite(entry.feeExponent)
+          ? entry.feeExponent
+          : DEFAULT_RISK_SETTINGS.feeExponent ?? 1;
+
       if (entry.pickSide !== 'Pass' && entry.kellyPct > 0 && entry.fillPrice !== null && entry.fillPrice > 0.01) {
-        const stake = roundTo(Math.min(bankroll, Math.max(0, (bankroll * entry.kellyPct) / 100)), 2);
+        const rawStake = Math.min(bankroll, Math.max(0, (bankroll * entry.kellyPct) / 100));
+        const stake = roundTo(Math.min(rawStake, capUsd), 2);
         entry.intendedStakeUsd = stake;
+        const effectiveCost = computePolymarketEffectiveCost(entry.fillPrice, feeRate, feeExp, 0);
+        entry.feeUsd = roundTo(stake * (1 - entry.fillPrice / effectiveCost), 2);
+
         if (entry.status === 'settled' && entry.actualRadiantWin !== null) {
           const won =
             entry.pickSide === 'Radiant' ? entry.actualRadiantWin : !entry.actualRadiantWin;
           entry.won = won;
-          const pnl = won ? stake * (1 / entry.fillPrice - 1) : -stake;
+          // Exact net payout after Polymarket parabolic taker fee (fee = shares * rate * p * (1-p))
+          const pnl = won ? stake * (1 / effectiveCost - 1) : -stake;
           entry.pnlUsd = roundTo(pnl, 2);
           bankroll = Math.max(0, bankroll + entry.pnlUsd);
         } else {
@@ -438,6 +497,7 @@ export class ForwardLedgerWorker {
         }
       } else {
         entry.intendedStakeUsd = 0;
+        entry.feeUsd = 0;
         entry.won = null;
         entry.pnlUsd = 0;
       }
@@ -734,16 +794,35 @@ export class ForwardLedgerWorker {
 
         const predDetail = this.neuralNet.predictDetail(liveFeat.featureVector);
 
+        const takerFeeRate =
+          typeof market.takerFeeRate === 'number' && Number.isFinite(market.takerFeeRate)
+            ? market.takerFeeRate
+            : DEFAULT_RISK_SETTINGS.takerFeeRate ?? 0.05;
+        const feeExponent =
+          typeof market.feeExponent === 'number' && Number.isFinite(market.feeExponent)
+            ? market.feeExponent
+            : DEFAULT_RISK_SETTINGS.feeExponent ?? 1;
+
         const riskSettings: BettingRiskSettings = {
           ...DEFAULT_RISK_SETTINGS,
           draftResidualBeta: this.modelState.learnedBeta,
           minEvPct: this.config.minEvPct,
           kellyMultiplier: this.config.kellyMultiplier,
           maxStakePct: this.config.maxStakePct,
-          takerFeePct: 0, // Real CLOB ask price already embeds execution spread
+          takerFeePct: 0,
+          takerFeeRate,
+          feeExponent,
         };
 
-        // Pass 1 evaluation at real top-of-book L2 asks
+        // Clean L2 orderbook midpoint anchor — strictly separated from VWAP execution fill price!
+        const l2MidRad = computeCleanL2MidpointRad(
+          radBookRes.snapshot,
+          direBookRes.snapshot,
+          marketMidRad
+        );
+        const l2MidDire = roundTo(1 - l2MidRad, 4);
+
+        // Pass 1 evaluation: anchor on clean L2 mid, charge top-of-book ask + exact Polymarket taker fee
         const evalPass1 = evaluatePolymarketOdds(
           predDetail.radiantProb,
           radBookRes.snapshot.bestAsk,
@@ -752,52 +831,69 @@ export class ForwardLedgerWorker {
           riskSettings,
           predDetail.draftResidualLogit,
           predDetail.ensembleStd,
-          liveFeat.ratingUncertainty
+          liveFeat.ratingUncertainty,
+          l2MidRad
         );
 
         const currentBankroll = this.getCurrentBankroll();
         let finalEval = evalPass1;
         let finalRadBook = radBookRes.snapshot;
         let finalDireBook = direBookRes.snapshot;
+        let executionBlockReason: string | null = null;
 
-        // Pass 2: If a trade triggers, walk the live L2 ask book for exact clip-size VWAP slippage
+        // Pass 2: If a trade triggers, verify live L2 book exists and walk visible depth without fabricating fills
         if (evalPass1.recommendation !== 'No Edge (Pass)') {
           const isRadPick = evalPass1.recommendation === 'Buy Radiant';
           const initialKellyPct = isRadPick
             ? evalPass1.radiant.quarterKellyPct
             : evalPass1.dire.quarterKellyPct;
           const clipUsd = Math.max(5, (currentBankroll * initialKellyPct) / 100);
+          const sideBookRes = isRadPick ? radBookRes : direBookRes;
 
-          if (isRadPick && radBookRes.rawAsks.length > 0) {
-            const { vwapAsk, levelsUsed } = computeVwapFromAsks(
-              radBookRes.rawAsks,
+          if (sideBookRes.snapshot.source !== 'clob-l2' || sideBookRes.rawAsks.length === 0) {
+            executionBlockReason = 'No live CLOB L2 book (no fill)';
+          } else {
+            const walked = computeVwapFromAsks(
+              sideBookRes.rawAsks,
               clipUsd,
-              radBookRes.snapshot.bestAsk
+              sideBookRes.snapshot.bestAsk
             );
-            finalRadBook = { ...radBookRes.snapshot, vwapAsk, levelsUsed };
-          } else if (!isRadPick && direBookRes.rawAsks.length > 0) {
-            const { vwapAsk, levelsUsed } = computeVwapFromAsks(
-              direBookRes.rawAsks,
-              clipUsd,
-              direBookRes.snapshot.bestAsk
-            );
-            finalDireBook = { ...direBookRes.snapshot, vwapAsk, levelsUsed };
+            if (walked.totalAvailableUsd < 5) {
+              executionBlockReason = `Thin L2 book ($${walked.totalAvailableUsd.toFixed(0)} visible — no fill)`;
+            } else {
+              const updatedSnap: ForwardOrderbookSideSnapshot = {
+                ...sideBookRes.snapshot,
+                vwapAsk: walked.vwapAsk,
+                levelsUsed: walked.levelsUsed,
+                filledFully: walked.filledFully,
+                totalAskDepthUsd: walked.totalAvailableUsd,
+              };
+              if (isRadPick) finalRadBook = updatedSnap;
+              else finalDireBook = updatedSnap;
+
+              // Re-evaluate against exact walked VWAP ask while keeping anchor fixed on clean L2 midpoint!
+              finalEval = evaluatePolymarketOdds(
+                predDetail.radiantProb,
+                finalRadBook.vwapAsk,
+                finalDireBook.vwapAsk,
+                'map',
+                riskSettings,
+                predDetail.draftResidualLogit,
+                predDetail.ensembleStd,
+                liveFeat.ratingUncertainty,
+                l2MidRad
+              );
+            }
           }
-
-          finalEval = evaluatePolymarketOdds(
-            predDetail.radiantProb,
-            finalRadBook.vwapAsk,
-            finalDireBook.vwapAsk,
-            'map',
-            riskSettings,
-            predDetail.draftResidualLogit,
-            predDetail.ensembleStd,
-            liveFeat.ratingUncertainty
-          );
         }
 
-        const isRadBet = finalEval.recommendation === 'Buy Radiant';
-        const isDireBet = finalEval.recommendation === 'Buy Dire';
+        const effectiveRecommendation: ForwardLedgerEntry['recommendation'] = executionBlockReason
+          ? 'No Edge (Pass)'
+          : finalEval.recommendation;
+        const effectivePassReason = executionBlockReason ?? finalEval.passReason;
+
+        const isRadBet = effectiveRecommendation === 'Buy Radiant';
+        const isDireBet = effectiveRecommendation === 'Buy Dire';
         const pickSide: ForwardLedgerEntry['pickSide'] = isRadBet
           ? 'Radiant'
           : isDireBet
@@ -820,9 +916,9 @@ export class ForwardLedgerWorker {
         const chosenBook = isRadBet ? finalRadBook : isDireBet ? finalDireBook : null;
         const fillPrice = chosenBook ? chosenBook.vwapAsk : null;
         const marketMidForPick = isRadBet
-          ? marketMidRad
+          ? l2MidRad
           : isDireBet
-          ? marketMidDire
+          ? l2MidDire
           : null;
         const slippageCents =
           fillPrice !== null && marketMidForPick !== null
@@ -865,8 +961,21 @@ export class ForwardLedgerWorker {
           polymarketSwapped: swapped,
           marketMidRad: roundTo(marketMidRad, 4),
           marketMidDire: roundTo(marketMidDire, 4),
+          l2MidRad,
+          l2MidDire,
           radiantBook: finalRadBook,
           direBook: finalDireBook,
+          takerFeeRate,
+          feeExponent,
+          feeUsd: 0,
+          configSnapshot: {
+            minEvPct: this.config.minEvPct,
+            kellyMultiplier: this.config.kellyMultiplier,
+            maxStakePct: this.config.maxStakePct,
+            takerFeeRate,
+            feeExponent,
+            freezeModel: this.config.freezeModel,
+          },
           modelVersionTag: this.modelState.modelVersionTag,
           modelTrainedAt: this.modelState.trainedAt,
           modelPatchName: this.modelState.patchName,
@@ -879,13 +988,13 @@ export class ForwardLedgerWorker {
           gbdtProb: roundTo(predDetail.gbdtProb, 4),
           neuralProb: roundTo(predDetail.neuralProb, 4),
           ensembleStd: roundTo(predDetail.ensembleStd, 4),
-          recommendation: finalEval.recommendation,
-          passReason: finalEval.passReason,
+          recommendation: effectiveRecommendation,
+          passReason: effectivePassReason,
           pickSide,
           pickTeam,
           evPct: roundTo(chosenSideEval.evPct, 2),
           edgePct: roundTo(chosenSideEval.edgePct, 2),
-          kellyPct: roundTo(chosenSideEval.quarterKellyPct, 2),
+          kellyPct: executionBlockReason ? 0 : roundTo(chosenSideEval.quarterKellyPct, 2),
           intendedStakeUsd: 0,
           fillPrice,
           marketMidForPick: marketMidForPick !== null ? roundTo(marketMidForPick, 4) : null,
@@ -897,6 +1006,7 @@ export class ForwardLedgerWorker {
           settledAt: null,
           settledMatchId: null,
           settlementMethod: null,
+          settlementDisagreement: null,
           won: null,
           pnlUsd: 0,
           bankrollBefore: currentBankroll,
@@ -961,79 +1071,119 @@ export class ForwardLedgerWorker {
     let voidedNow = 0;
 
     try {
-      const recentMatches = await this.deps.fetchRecentProMatches(120, true).catch(() => [] as ProMatchRecord[]);
-      const byMatchId = new Map<number, ProMatchRecord>();
-      for (const m of recentMatches) {
-        byMatchId.set(m.match_id, m);
+      // 1. PRIMARY: Settle directly off Polymarket's exact market contract resolution (0 OpenDota API calls!)
+      const remainingAfterPoly: ForwardLedgerEntry[] = [];
+      for (const entry of eligible) {
+        const pmRes = await this.deps
+          .fetchPolymarketMarketResolution(entry.polymarketMarketId)
+          .catch(() => ({
+            resolved: false,
+            outcome0Won: null as boolean | null,
+            closed: false,
+            umaResolutionStatus: null as string | null,
+          }));
+
+        if (pmRes.resolved && pmRes.outcome0Won !== null) {
+          const radiantWon = entry.polymarketSwapped ? !pmRes.outcome0Won : pmRes.outcome0Won;
+          entry.status = 'settled';
+          entry.actualRadiantWin = radiantWon;
+          entry.settledAt = nowMs;
+          entry.settledMatchId = null;
+          entry.settlementMethod = 'polymarket-resolution';
+          settledNow++;
+        } else {
+          remainingAfterPoly.push(entry);
+        }
       }
 
-      for (const entry of eligible) {
+      // 2. FALLBACK ONLY: Query OpenDota ONLY for entries still unresolved >75m after capture (and if quota allows)
+      const fallbackEligible = remainingAfterPoly.filter(
+        (e) => nowMs - e.capturedAt >= 75 * 60 * 1000
+      );
+      const quota = this.deps.getOpenDotaQuotaStatus();
+      const canUseOpenDota =
+        fallbackEligible.length > 0 &&
+        !quota.rateLimited &&
+        (quota.remainingDay === null || quota.remainingDay > 20);
+
+      let recentMatches: ProMatchRecord[] = [];
+      const byMatchId = new Map<number, ProMatchRecord>();
+      if (canUseOpenDota) {
+        recentMatches = await this.deps
+          .fetchRecentProMatches(100, false)
+          .catch(() => [] as ProMatchRecord[]);
+        for (const m of recentMatches) {
+          byMatchId.set(m.match_id, m);
+        }
+      }
+
+      for (const entry of remainingAfterPoly) {
         let resolved: { radiantWin: boolean; matchId: number; method: 'match-id' | 'hero-team-match' } | null = null;
 
-        // 1. Direct numeric OpenDota match ID lookup
-        if (/^\d{6,}$/.test(entry.matchId)) {
-          const numId = Number(entry.matchId);
-          const directHit = byMatchId.get(numId);
-          if (directHit) {
-            resolved = {
-              radiantWin: directHit.radiant_win,
-              matchId: directHit.match_id,
-              method: 'match-id',
-            };
-          } else if (nowMs - entry.capturedAt >= 25 * 60 * 1000) {
-            const fetched = await this.deps.fetchMatchById(numId).catch(() => null);
-            if (fetched && fetched.duration > 300) {
+        if (canUseOpenDota && nowMs - entry.capturedAt >= 75 * 60 * 1000) {
+          if (/^\d{6,}$/.test(entry.matchId)) {
+            const numId = Number(entry.matchId);
+            const directHit = byMatchId.get(numId);
+            if (directHit) {
               resolved = {
-                radiantWin: fetched.radiant_win,
-                matchId: fetched.match_id,
+                radiantWin: directHit.radiant_win,
+                matchId: directHit.match_id,
                 method: 'match-id',
               };
-            }
-          }
-        }
-
-        // 2. Hero-set + team-name match (handles Hawk.live IDs and cross-feed settling with 100% accuracy)
-        if (!resolved && recentMatches.length > 0) {
-          const captureSec = Math.floor(entry.capturedAt / 1000);
-          let bestCandidate: { match: ProMatchRecord; swapped: boolean; score: number } | null = null;
-
-          for (const m of recentMatches) {
-            const dt = m.start_time - captureSec;
-            if (dt < -45 * 60 || dt > 5 * 3600) continue;
-
-            const directTeams =
-              teamNamesMatch(entry.radiantName, m.radiant_name) &&
-              teamNamesMatch(entry.direName, m.dire_name);
-            const swappedTeams =
-              teamNamesMatch(entry.radiantName, m.dire_name) &&
-              teamNamesMatch(entry.direName, m.radiant_name);
-            if (!directTeams && !swappedTeams) continue;
-
-            const directHeroMatch =
-              heroOverlapCount(entry.radiantHeroes, m.radiant_heroes) +
-              heroOverlapCount(entry.direHeroes, m.dire_heroes);
-            const swappedHeroMatch =
-              heroOverlapCount(entry.radiantHeroes, m.dire_heroes) +
-              heroOverlapCount(entry.direHeroes, m.radiant_heroes);
-
-            const isSwapped = swappedHeroMatch > directHeroMatch;
-            const heroScore = Math.max(directHeroMatch, swappedHeroMatch);
-
-            if (heroScore >= 7) {
-              if (!bestCandidate || heroScore > bestCandidate.score) {
-                bestCandidate = { match: m, swapped: isSwapped, score: heroScore };
+            } else {
+              const fetched = await this.deps.fetchMatchById(numId).catch(() => null);
+              if (fetched && fetched.duration > 300) {
+                resolved = {
+                  radiantWin: fetched.radiant_win,
+                  matchId: fetched.match_id,
+                  method: 'match-id',
+                };
               }
             }
           }
 
-          if (bestCandidate) {
-            resolved = {
-              radiantWin: bestCandidate.swapped
-                ? !bestCandidate.match.radiant_win
-                : bestCandidate.match.radiant_win,
-              matchId: bestCandidate.match.match_id,
-              method: 'hero-team-match',
-            };
+          if (!resolved && recentMatches.length > 0) {
+            const captureSec = Math.floor(entry.capturedAt / 1000);
+            let bestCandidate: { match: ProMatchRecord; swapped: boolean; score: number } | null = null;
+
+            for (const m of recentMatches) {
+              const dt = m.start_time - captureSec;
+              if (dt < -45 * 60 || dt > 5 * 3600) continue;
+
+              const directTeams =
+                teamNamesMatch(entry.radiantName, m.radiant_name) &&
+                teamNamesMatch(entry.direName, m.dire_name);
+              const swappedTeams =
+                teamNamesMatch(entry.radiantName, m.dire_name) &&
+                teamNamesMatch(entry.direName, m.radiant_name);
+              if (!directTeams && !swappedTeams) continue;
+
+              const directHeroMatch =
+                heroOverlapCount(entry.radiantHeroes, m.radiant_heroes) +
+                heroOverlapCount(entry.direHeroes, m.dire_heroes);
+              const swappedHeroMatch =
+                heroOverlapCount(entry.radiantHeroes, m.dire_heroes) +
+                heroOverlapCount(entry.direHeroes, m.radiant_heroes);
+
+              const isSwapped = swappedHeroMatch > directHeroMatch;
+              const heroScore = Math.max(directHeroMatch, swappedHeroMatch);
+
+              if (heroScore >= 7) {
+                if (!bestCandidate || heroScore > bestCandidate.score) {
+                  bestCandidate = { match: m, swapped: isSwapped, score: heroScore };
+                }
+              }
+            }
+
+            if (bestCandidate) {
+              resolved = {
+                radiantWin: bestCandidate.swapped
+                  ? !bestCandidate.match.radiant_win
+                  : bestCandidate.match.radiant_win,
+                matchId: bestCandidate.match.match_id,
+                method: 'hero-team-match',
+              };
+            }
           }
         }
 
@@ -1044,7 +1194,7 @@ export class ForwardLedgerWorker {
           entry.settledMatchId = resolved.matchId;
           entry.settlementMethod = resolved.method;
           settledNow++;
-        } else if (nowMs - entry.capturedAt >= 14 * 3600 * 1000) {
+        } else if (nowMs - entry.capturedAt >= 18 * 3600 * 1000) {
           entry.status = 'void';
           entry.settledAt = nowMs;
           entry.settlementMethod = 'expired-void';
@@ -1188,7 +1338,7 @@ export class ForwardLedgerWorker {
     const diagnostics = computeBacktestStatisticalDiagnostics({
       mapRecords: settledMaps.map((e) => ({
         modelProb: e.anchoredRadProb,
-        marketProb: e.marketMidRad,
+        marketProb: e.l2MidRad ?? e.marketMidRad,
         outcome: e.actualRadiantWin ? 1 : 0,
       })),
       betRecords: betsSettled.map((e) => ({
@@ -1254,10 +1404,16 @@ export class ForwardLedgerWorker {
       }
     }
 
+    const quota = this.deps.getOpenDotaQuotaStatus();
     return {
       config: { ...this.config },
       modelState: { ...this.modelState },
-      runtime: { ...this.runtime },
+      runtime: {
+        ...this.runtime,
+        openDotaRemainingDay: quota.remainingDay,
+        openDotaRateLimited: quota.rateLimited,
+        adminProtected: this.deps.isAdminProtected(),
+      },
       stats,
       equityCurve,
       entries: [...chronological].reverse(), // Newest first for table display
@@ -1348,6 +1504,14 @@ export class ForwardLedgerWorker {
         const askRad = radBestAsk ?? Math.min(0.99, marketMidRad + 0.01);
         const askDire = direBestAsk ?? Math.min(0.99, marketMidDire + 0.01);
         const hasFullDraft = radHeroes.length === 5 && direHeroes.length === 5;
+        const marketTakerFeeRate =
+          typeof market.takerFeeRate === 'number' && Number.isFinite(market.takerFeeRate)
+            ? market.takerFeeRate
+            : DEFAULT_RISK_SETTINGS.takerFeeRate ?? 0.05;
+        const marketFeeExponent =
+          typeof market.feeExponent === 'number' && Number.isFinite(market.feeExponent)
+            ? market.feeExponent
+            : DEFAULT_RISK_SETTINGS.feeExponent ?? 1;
         const evalRes = evaluatePolymarketOdds(
           detail.radiantProb,
           askRad,
@@ -1360,13 +1524,16 @@ export class ForwardLedgerWorker {
             kellyMultiplier: this.config.kellyMultiplier,
             maxStakePct: this.config.maxStakePct,
             takerFeePct: 0,
+            takerFeeRate: marketTakerFeeRate,
+            feeExponent: marketFeeExponent,
           },
           hasFullDraft && market.marketType === 'map' ? detail.draftResidualLogit : null,
           detail.ensembleStd,
-          feat.ratingUncertainty
+          feat.ratingUncertainty,
+          marketMidRad
         );
         quickModelRadProb = roundTo(evalRes.radiant.modelProb, 4);
-        if (hasFullDraft && live.game_time <= 120) {
+        if (hasFullDraft && market.marketType === 'map' && live.game_time <= 120) {
           quickRecommendation = evalRes.recommendation;
           quickEvPct = roundTo(evalRes.bestEvPct, 2);
         }
@@ -1415,6 +1582,8 @@ export class ForwardLedgerWorker {
         direBestAsk,
         liquidity: market.liquidity,
         volume: market.volume,
+        takerFeeRate: market.takerFeeRate ?? DEFAULT_RISK_SETTINGS.takerFeeRate ?? 0.05,
+        feeExponent: market.feeExponent ?? DEFAULT_RISK_SETTINGS.feeExponent ?? 1,
         quickModelRadProb,
         quickRecommendation,
         quickEvPct,
@@ -1493,6 +1662,8 @@ export class ForwardLedgerWorker {
           bestAskA,
           liquidity: m.liquidity,
           volume: m.volume,
+          takerFeeRate: m.takerFeeRate ?? DEFAULT_RISK_SETTINGS.takerFeeRate ?? 0.05,
+          feeExponent: m.feeExponent ?? DEFAULT_RISK_SETTINGS.feeExponent ?? 1,
         };
       });
 
@@ -1669,6 +1840,18 @@ export class ForwardLedgerWorker {
       ),
     ]);
 
+    const takerFeeRate =
+      typeof req.takerFeeRate === 'number' && Number.isFinite(req.takerFeeRate)
+        ? clampNumber(req.takerFeeRate, 0, 0.25)
+        : DEFAULT_RISK_SETTINGS.takerFeeRate ?? 0.05;
+    const feeExponent =
+      typeof req.feeExponent === 'number' && Number.isFinite(req.feeExponent)
+        ? clampNumber(req.feeExponent, 0, 4)
+        : DEFAULT_RISK_SETTINGS.feeExponent ?? 1;
+
+    // Anchor draft-residual model strictly on clean L2 midpoint — never on slipped ask VWAP
+    const l2MidRad = computeCleanL2MidpointRad(radBookRes.snapshot, direBookRes.snapshot, marketMidRad);
+
     const riskSettings: BettingRiskSettings = {
       ...DEFAULT_RISK_SETTINGS,
       draftResidualBeta: this.modelState.learnedBeta,
@@ -1676,6 +1859,8 @@ export class ForwardLedgerWorker {
       kellyMultiplier: this.config.kellyMultiplier,
       maxStakePct: this.config.maxStakePct,
       takerFeePct: 0,
+      takerFeeRate,
+      feeExponent,
     };
 
     const evalRes = evaluatePolymarketOdds(
@@ -1686,14 +1871,66 @@ export class ForwardLedgerWorker {
       riskSettings,
       hasFullDraft && marketType === 'map' ? detail.draftResidualLogit : null,
       detail.ensembleStd,
-      liveFeat.ratingUncertainty
+      liveFeat.ratingUncertainty,
+      l2MidRad
     );
 
+    // Strict live pre-2:00 tradeable signal gate: ONLY real, complete 10-hero drafts
+    // on single-map markets before the 2:00 cutoff can generate a Buy signal & Kelly stake.
+    const isLive = req.isLive === true;
+    const isCustomDraft = req.isCustomDraft === true;
+    const gameTime = typeof req.gameTime === 'number' && Number.isFinite(req.gameTime) ? req.gameTime : null;
+
+    let displayOnlyReason: string | null = null;
+    if (!isLive) {
+      displayOnlyReason = 'Upcoming pre-draft matchup — Display Only (no Buy signal before Pick 10)';
+    } else if (isCustomDraft) {
+      displayOnlyReason = 'Hypothetical custom draft — Display Only (priced against current market)';
+    } else if (marketType !== 'map') {
+      displayOnlyReason = 'Series market — Display Only (model calibrated for single-map Pick-10 entries)';
+    } else if (!hasFullDraft) {
+      displayOnlyReason = 'Draft incomplete (<10 heroes locked) — Display Only until Pick 10';
+    } else if (gameTime === null || gameTime > 120) {
+      displayOnlyReason = 'Past 2:00 post-draft cutoff — Display Only (in-game clock expired)';
+    }
+
+    const isTradeableSignal = displayOnlyReason === null;
+
+    // Also block Buy signals if live CLOB L2 orderbook is unavailable or lacks depth
+    let finalRecommendation = evalRes.recommendation;
+    let finalPassReason = evalRes.passReason;
+    let finalRadKellyPct = evalRes.radiant.quarterKellyPct;
+    let finalDireKellyPct = evalRes.dire.quarterKellyPct;
+
+    if (!isTradeableSignal) {
+      finalRecommendation = 'No Edge (Pass)';
+      finalPassReason = displayOnlyReason;
+      finalRadKellyPct = 0;
+      finalDireKellyPct = 0;
+    } else if (finalRecommendation !== 'No Edge (Pass)') {
+      const chosenBook =
+        finalRecommendation === 'Buy Radiant' ? radBookRes.snapshot : direBookRes.snapshot;
+      if (chosenBook.source !== 'clob-l2') {
+        finalRecommendation = 'No Edge (Pass)';
+        finalPassReason = 'Live CLOB L2 orderbook unavailable (no fabricated fills)';
+        finalRadKellyPct = 0;
+        finalDireKellyPct = 0;
+      } else if (
+        typeof chosenBook.totalAskDepthUsd === 'number' &&
+        chosenBook.totalAskDepthUsd < 5
+      ) {
+        finalRecommendation = 'No Edge (Pass)';
+        finalPassReason = `Thin L2 book (<$5 visible ask depth)`;
+        finalRadKellyPct = 0;
+        finalDireKellyPct = 0;
+      }
+    }
+
     const activeKellyPct =
-      evalRes.recommendation === 'Buy Radiant'
-        ? evalRes.radiant.quarterKellyPct
-        : evalRes.recommendation === 'Buy Dire'
-        ? evalRes.dire.quarterKellyPct
+      finalRecommendation === 'Buy Radiant'
+        ? finalRadKellyPct
+        : finalRecommendation === 'Buy Dire'
+        ? finalDireKellyPct
         : 0;
 
     const confidence: GameEvaluationResponse['confidence'] =
@@ -1711,6 +1948,9 @@ export class ForwardLedgerWorker {
       patchName: this.modelState.patchName,
       appliedDraftBeta: evalRes.appliedDraftBeta ?? this.modelState.learnedBeta,
       hasFullDraft,
+      isTradeableSignal,
+      displayOnlyReason,
+      takerFeeRate,
       radiantTeamId: resolvedRadTeamId,
       direTeamId: resolvedDireTeamId,
       radiantName,
@@ -1728,17 +1968,17 @@ export class ForwardLedgerWorker {
       confidence,
       radiantBook: radBookRes.snapshot,
       direBook: direBookRes.snapshot,
-      marketMidRad: roundTo(marketMidRad, 4),
-      marketMidDire: roundTo(marketMidDire, 4),
-      recommendation: evalRes.recommendation,
-      passReason: evalRes.passReason,
+      marketMidRad: roundTo(l2MidRad, 4),
+      marketMidDire: roundTo(1 - l2MidRad, 4),
+      recommendation: finalRecommendation,
+      passReason: finalPassReason,
       bestEvPct: roundTo(evalRes.bestEvPct, 2),
       radiantEvPct: roundTo(evalRes.radiant.evPct, 2),
       direEvPct: roundTo(evalRes.dire.evPct, 2),
       radiantEdgePct: roundTo(evalRes.radiant.edgePct, 2),
       direEdgePct: roundTo(evalRes.dire.edgePct, 2),
-      radiantKellyPct: roundTo(evalRes.radiant.quarterKellyPct, 2),
-      direKellyPct: roundTo(evalRes.dire.quarterKellyPct, 2),
+      radiantKellyPct: roundTo(finalRadKellyPct, 2),
+      direKellyPct: roundTo(finalDireKellyPct, 2),
       recommendedStakeUsd: roundTo((bankrollUsd * activeKellyPct) / 100, 2),
       attributions: explained.attributions,
       radiantSynergyPairs: liveFeat.radiantSynergyPairs,
@@ -1768,6 +2008,7 @@ export class ForwardLedgerWorker {
       'anchored_rad_prob',
       'draft_residual_logit',
       'market_mid_rad',
+      'l2_mid_rad',
       'rad_l2_best_bid',
       'rad_l2_best_ask',
       'rad_l2_vwap_ask',
@@ -1777,6 +2018,8 @@ export class ForwardLedgerWorker {
       'dire_l2_vwap_ask',
       'dire_depth_1c_usd',
       'price_source',
+      'taker_fee_rate',
+      'fee_usd',
       'recommendation',
       'pick_side',
       'pick_team',
@@ -1788,6 +2031,9 @@ export class ForwardLedgerWorker {
       'slippage_cents',
       'spread_cents',
       'pass_reason',
+      'config_min_ev_pct',
+      'config_kelly_mult',
+      'config_freeze_model',
       'status',
       'actual_radiant_win',
       'won',
@@ -1818,6 +2064,7 @@ export class ForwardLedgerWorker {
         escapeCsvCell(e.anchoredRadProb),
         escapeCsvCell(e.draftResidualLogit),
         escapeCsvCell(e.marketMidRad),
+        escapeCsvCell(e.l2MidRad ?? e.marketMidRad),
         escapeCsvCell(e.radiantBook.bestBid ?? ''),
         escapeCsvCell(e.radiantBook.bestAsk),
         escapeCsvCell(e.radiantBook.vwapAsk),
@@ -1827,6 +2074,8 @@ export class ForwardLedgerWorker {
         escapeCsvCell(e.direBook.vwapAsk),
         escapeCsvCell(e.direBook.askDepth1cUsd ?? ''),
         escapeCsvCell(priceSource, true),
+        escapeCsvCell(e.takerFeeRate ?? DEFAULT_RISK_SETTINGS.takerFeeRate ?? 0.05),
+        escapeCsvCell(e.feeUsd ?? 0),
         escapeCsvCell(e.recommendation, true),
         escapeCsvCell(e.pickSide, true),
         escapeCsvCell(e.pickTeam, true),
@@ -1838,6 +2087,9 @@ export class ForwardLedgerWorker {
         escapeCsvCell(e.slippageCents ?? ''),
         escapeCsvCell(e.spreadCents ?? ''),
         escapeCsvCell(e.passReason ?? '', true),
+        escapeCsvCell(e.configSnapshot?.minEvPct ?? ''),
+        escapeCsvCell(e.configSnapshot?.kellyMultiplier ?? ''),
+        escapeCsvCell(e.configSnapshot ? String(e.configSnapshot.freezeModel) : ''),
         escapeCsvCell(e.status, true),
         escapeCsvCell(e.actualRadiantWin === null ? '' : e.actualRadiantWin ? 'Radiant' : 'Dire'),
         escapeCsvCell(e.won === null ? '' : e.won ? 'WIN' : 'LOSS'),

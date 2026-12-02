@@ -8,14 +8,37 @@ import type {
 
 export const DEFAULT_RISK_SETTINGS: BettingRiskSettings = {
   marketAnchorWeight: 0.4, // 40% logit shrinkage toward power-devigged market line in anchored-full mode
-  draftResidualBeta: 1.0, // Calibrated 1:1 prior for combinatorial draft-residual logits (auto-learned OOF in backtester)
-  minEvPct: 4.0, // Require >= +4% EV buffer above CLOB ask spread
+  draftResidualBeta: 0.35, // Conservative initial shrinkage prior before forward OOS evidence accumulates
+  minEvPct: 4.0, // Require >= +4% net EV buffer after ask spread & Polymarket taker fees
   minSharePrice: 0.3, // Block <30c high-variance longshots by default
   kellyMultiplier: 0.25, // 1/4-Kelly base fraction
   maxStakePct: 8.0, // Max 8% of bankroll on any single map
-  uncertaintyThrottle: 1.5, // Epistemic model-disagreement & Glicko RD Kelly discount (full-model mode)
-  takerFeePct: 0, // Polymarket CLOB has 0% taker fee (execution cost is modeled via +1c ask spread)
+  uncertaintyThrottle: 1.5, // Epistemic model-disagreement & Glicko RD Kelly discount
+  takerFeePct: 0, // Legacy flat fee % (overridden by Polymarket parabolic takerFeeRate)
+  takerFeeRate: 0.05, // Polymarket sports_fees_v3 parabolic rate: fee = shares * 0.05 * p * (1 - p)
+  feeExponent: 1,
 };
+
+/**
+ * Exact Polymarket CLOB sports/esports taker cost per share:
+ *   Fee per share = feeRate * (p * (1 - p))^exponent
+ *   Effective cost per $1-payout share = p + Fee per share
+ */
+export function computePolymarketEffectiveCost(
+  askPrice: number,
+  takerFeeRate = 0.05,
+  feeExponent = 1,
+  legacyFlatFeePct = 0
+): number {
+  const p = Math.max(0.01, Math.min(0.99, askPrice));
+  if (typeof takerFeeRate === 'number' && Number.isFinite(takerFeeRate) && takerFeeRate > 0) {
+    const exp = Number.isFinite(feeExponent) && feeExponent > 0 ? feeExponent : 1;
+    const feePerShare = takerFeeRate * Math.pow(p * (1 - p), exp);
+    return Math.min(0.995, p + feePerShare);
+  }
+  const flatFrac = Math.max(0, (legacyFlatFeePct || 0) / 100);
+  return Math.min(0.995, p + flatFrac);
+}
 
 const TEAM_ALIASES: Record<string, string[]> = {
   navi: ['natusvincere', 'navi', 'nv'],
@@ -237,18 +260,18 @@ export function blendWithMarketPrior(
  * draft-residual shrinkage coefficient beta in:
  *   P(Radiant Win) = sigmoid(logit(marketMidRad) + beta * draftResidualLogit)
  *
- * Uses exact MAP Newton-Raphson with a conservative Gaussian prior centered at priorBeta (0.50)
- * so early small-sample days never blow up beta, while converging toward true unpriced draft alpha.
+ * Uses exact MAP Newton-Raphson with a conservative Gaussian prior centered at priorBeta
+ * and NO artificial lower floor above 0.0 so pure noise shrinks cleanly to beta = 0.
  */
 export function fitWalkForwardDraftBeta(
   observations: Array<{ marketMidRad: number; draftResidualLogit: number; radiantWin: number }>,
-  priorBeta = 1.0,
-  priorPrecision = 2.5
+  priorBeta = 0.35,
+  priorPrecision = 5.0
 ): number {
-  if (observations.length < 8) return priorBeta;
+  if (observations.length < 8) return Number(Math.max(0, Math.min(1.5, priorBeta)).toFixed(3));
 
   let beta = priorBeta;
-  for (let iter = 0; iter < 12; iter++) {
+  for (let iter = 0; iter < 14; iter++) {
     let grad = priorPrecision * (beta - priorBeta);
     let hess = priorPrecision;
     for (let i = 0; i < observations.length; i++) {
@@ -264,7 +287,7 @@ export function fitWalkForwardDraftBeta(
     if (Math.abs(step) < 1e-5) break;
   }
 
-  return Number(Math.max(0.35, Math.min(1.75, beta)).toFixed(3));
+  return Number(Math.max(0.0, Math.min(1.5, beta)).toFixed(3));
 }
 
 export interface SideBetEvaluation {
@@ -301,13 +324,23 @@ export function evaluatePolymarketOdds(
   riskSettings: BettingRiskSettings = DEFAULT_RISK_SETTINGS,
   draftResidualLogit?: number | null,
   epistemicStd = 0.025,
-  ratingUncertainty = 0.25
+  ratingUncertainty = 0.25,
+  marketAnchorRadProb?: number | null
 ): MatchBettingEvaluation {
   const cRad = Math.max(0.01, Math.min(0.99, radiantPrice));
   const cDire = Math.max(0.01, Math.min(0.99, direPrice));
   const sumPrices = cRad + cDire;
   const overroundPct = (sumPrices - 1) * 100;
-  const [devigRad, devigDire] = powerDevig(cRad, cDire);
+
+  // Separate clean market consensus (midpoint) from execution fill cost (VWAP ask)
+  // so slippage never artificially pulls the model's fair probability upward!
+  const [devigRad, devigDire] =
+    typeof marketAnchorRadProb === 'number' &&
+    Number.isFinite(marketAnchorRadProb) &&
+    marketAnchorRadProb > 0.01 &&
+    marketAnchorRadProb < 0.99
+      ? [marketAnchorRadProb, 1 - marketAnchorRadProb]
+      : powerDevig(cRad, cDire);
 
   let rawRad: number;
   let pRad: number;
@@ -319,15 +352,14 @@ export function evaluatePolymarketOdds(
     marketType === 'map'
   ) {
     // Calibrated Market-Conditional Residual Mode:
-    // Anchor on power-devigged Polymarket consensus and apply shrunk/learned beta * draftResidualLogit.
+    // Anchor strictly on clean midpoint consensus and apply shrunk/learned beta * draftResidualLogit.
     rawRad = radiantModelProb;
-    const beta = Math.max(0.1, Math.min(1.8, riskSettings.draftResidualBeta ?? 1.0));
+    const beta = Math.max(0.0, Math.min(1.5, riskSettings.draftResidualBeta ?? 0.35));
     appliedDraftBeta = beta;
     const clampedShift = Math.max(-0.85, Math.min(0.85, draftResidualLogit * beta));
     pRad = sigmoid(logit(devigRad) + clampedShift);
   } else {
     rawRad = marketType === 'series' ? singleMapToBo3Prob(radiantModelProb) : radiantModelProb;
-    // Dynamically increase market anchor slightly when model uncertainty is high
     const dynAnchor = Math.min(
       0.85,
       riskSettings.marketAnchorWeight + Math.max(0, epistemicStd - 0.03) * 1.5
@@ -335,19 +367,30 @@ export function evaluatePolymarketOdds(
     pRad = blendWithMarketPrior(rawRad, devigRad, dynAnchor);
   }
 
-  const isDraftResidualMode = appliedDraftBeta !== null;
   const rawDire = 1 - rawRad;
   const pDire = 1 - pRad;
-  const feeFrac = Math.max(0, (riskSettings.takerFeePct ?? 0) / 100);
+  const feeRate =
+    typeof riskSettings.takerFeeRate === 'number' && Number.isFinite(riskSettings.takerFeeRate)
+      ? Math.max(0, riskSettings.takerFeeRate)
+      : 0;
+  const feeExp =
+    typeof riskSettings.feeExponent === 'number' && Number.isFinite(riskSettings.feeExponent)
+      ? riskSettings.feeExponent
+      : 1;
   const throttle = Math.max(0, riskSettings.uncertaintyThrottle ?? 1.5);
-  // In Draft-Residual mode, Polymarket already anchors team strength and the combinatorial draft
-  // sub-model is convex/deterministic, so don't penalize Kelly stakes for team-Elo family disagreement.
-  const combinedSigma = isDraftResidualMode
-    ? 0
-    : Math.hypot(Math.max(0, epistemicStd), Math.max(0, ratingUncertainty) * 0.035);
+  // Keep uncertainty discount active in ALL modes (including draft-residual) so high model/team uncertainty shrinks stakes
+  const combinedSigma = Math.hypot(
+    Math.max(0, epistemicStd),
+    Math.max(0, ratingUncertainty) * 0.035
+  );
 
   const evalSide = (rawP: number, p: number, c: number, devig: number): SideBetEvaluation => {
-    const effectiveCost = Math.min(0.99, c + feeFrac);
+    const effectiveCost = computePolymarketEffectiveCost(
+      c,
+      feeRate,
+      feeExp,
+      riskSettings.takerFeePct ?? 0
+    );
     const decimalOdds = 1 / effectiveCost;
     const edge = p - effectiveCost;
     const edgePct = edge * 100;

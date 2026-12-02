@@ -432,6 +432,8 @@ export interface PolymarketMarketLine {
   volume: number;
   liquidity: number;
   gameStartTime: string | null;
+  takerFeeRate?: number; // Polymarket parabolic feeSchedule.rate (e.g. 0.05 for sports_fees_v3)
+  feeExponent?: number; // Polymarket feeSchedule.exponent (default 1)
 }
 
 export interface PolymarketEvent {
@@ -491,7 +493,9 @@ export interface BettingRiskSettings {
   kellyMultiplier: number; // e.g., 0.25 = 1/4-Kelly, 0.125 = 1/8-Kelly
   maxStakePct: number; // max % of bankroll per single bet (e.g., 8%)
   uncertaintyThrottle: number; // Epistemic uncertainty penalty strength (0..3, default 1.5)
-  takerFeePct: number; // Estimated fee / slippage friction % on notional (default 0.5%)
+  takerFeePct: number; // Legacy flat fee % (used when takerFeeRate is not specified)
+  takerFeeRate?: number; // Polymarket parabolic taker fee coefficient (e.g. 0.05 -> fee = rate * p * (1-p))
+  feeExponent?: number; // Polymarket fee exponent (default 1)
 }
 
 export interface PolymarketHistoricalMapPrice {
@@ -520,9 +524,20 @@ export interface ForwardOrderbookSideSnapshot {
   bestAsk: number;
   topAskSizeUsd: number | null;
   askDepth1cUsd: number | null;
+  totalAskDepthUsd?: number | null;
   vwapAsk: number;
   levelsUsed: number;
+  filledFully?: boolean;
   source: 'clob-l2' | 'gamma-bbo' | 'mid-fallback';
+}
+
+export interface ForwardEntryConfigSnapshot {
+  minEvPct: number;
+  kellyMultiplier: number;
+  maxStakePct: number;
+  takerFeeRate: number;
+  feeExponent: number;
+  freezeModel: boolean;
 }
 
 export interface ForwardLedgerEntry {
@@ -547,8 +562,14 @@ export interface ForwardLedgerEntry {
   polymarketSwapped: boolean;
   marketMidRad: number;
   marketMidDire: number;
+  l2MidRad?: number | null; // Clean L2 orderbook midpoint used as both model anchor & Brier/log-loss benchmark
+  l2MidDire?: number | null;
   radiantBook: ForwardOrderbookSideSnapshot;
   direBook: ForwardOrderbookSideSnapshot;
+  takerFeeRate?: number;
+  feeExponent?: number;
+  feeUsd?: number;
+  configSnapshot?: ForwardEntryConfigSnapshot;
   modelVersionTag: string;
   modelTrainedAt: number | null;
   modelPatchName: string;
@@ -578,7 +599,13 @@ export interface ForwardLedgerEntry {
   actualRadiantWin: boolean | null;
   settledAt: number | null;
   settledMatchId: number | null;
-  settlementMethod: 'match-id' | 'hero-team-match' | 'expired-void' | null;
+  settlementMethod:
+    | 'polymarket-resolution'
+    | 'match-id'
+    | 'hero-team-match'
+    | 'expired-void'
+    | null;
+  settlementDisagreement?: string | null;
   won: boolean | null;
   pnlUsd: number;
   bankrollBefore: number;
@@ -619,6 +646,9 @@ export interface ForwardWorkerRuntime {
   activePolymarketDraftCount: number;
   lastScanNote: string;
   ledgerFilePath: string;
+  openDotaRemainingDay?: number | null;
+  openDotaRateLimited?: boolean;
+  adminProtected?: boolean;
 }
 
 export interface ForwardLedgerStats {
@@ -718,6 +748,8 @@ export interface GameBoardLiveItem {
   radBestAsk: number | null;
   direBestBid: number | null;
   direBestAsk: number | null;
+  takerFeeRate?: number;
+  feeExponent?: number;
   liquidity: number;
   volume: number;
   quickModelRadProb: number | null;
@@ -749,6 +781,8 @@ export interface GameBoardUpcomingItem {
     tokenB: string | null;
     bestBidA: number | null;
     bestAskA: number | null;
+    takerFeeRate?: number;
+    feeExponent?: number;
     liquidity: number;
     volume: number;
   }>;
@@ -786,7 +820,12 @@ export interface GameEvaluationRequest {
   radBestAsk?: number | null;
   direBestBid?: number | null;
   direBestAsk?: number | null;
+  takerFeeRate?: number;
+  feeExponent?: number;
   bankrollUsd?: number;
+  isLive?: boolean;
+  isCustomDraft?: boolean;
+  gameTime?: number;
 }
 
 export interface GameEvaluationResponse {
@@ -795,6 +834,9 @@ export interface GameEvaluationResponse {
   patchName: string;
   appliedDraftBeta: number;
   hasFullDraft: boolean;
+  isTradeableSignal: boolean;
+  displayOnlyReason: string | null;
+  takerFeeRate: number;
   radiantTeamId: number | null;
   direTeamId: number | null;
   radiantName: string;
