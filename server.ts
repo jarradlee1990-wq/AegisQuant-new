@@ -2984,6 +2984,20 @@ async function startServer() {
     }
   });
 
+  app.get('/api/version', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      version: 'v2.4.0',
+      features: [
+        'polymarket-first-settlement',
+        'l2-midpoint-anchor',
+        'parabolic-5pct-taker-fee',
+        'strict-pre-2min-trade-gate',
+        'opendota-disk-cache',
+      ],
+    });
+  });
+
   if (IS_PROD) {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));

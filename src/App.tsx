@@ -39,6 +39,8 @@ const NeuralNetworkView = lazy(() =>
 
 type WorkspaceTab = 'games' | 'forward-ledger' | 'backtest' | 'neural-net';
 
+export const APP_VERSION = 'v2.4.0';
+
 const NAV_ITEMS: Array<{
   id: WorkspaceTab;
   label: string;
@@ -234,9 +236,12 @@ export default function App() {
     <div className="min-h-screen flex bg-[#0B0F17] text-slate-100">
       {/* Desktop Left Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 border-r border-slate-800 bg-[#0E1420]">
-        <div className="h-14 px-5 flex items-center border-b border-slate-800">
+        <div className="h-14 px-5 flex items-center justify-between border-b border-slate-800">
           <span className="text-base font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
             Aegis Quant
+          </span>
+          <span className="text-[11px] font-mono tabular-nums text-amber-400">
+            {APP_VERSION}
           </span>
         </div>
 
@@ -332,7 +337,7 @@ export default function App() {
           >
             <div className="h-14 px-5 flex items-center justify-between border-b border-slate-800">
               <span className="text-base font-bold text-slate-100 whitespace-nowrap">
-                Aegis Quant
+                Aegis Quant <span className="text-xs font-mono text-amber-400 ml-1">{APP_VERSION}</span>
               </span>
               <button
                 type="button"
@@ -405,6 +410,7 @@ export default function App() {
                 {cachedBoard.liveGames.length} live · {cachedBoard.upcomingGames.length} upcoming
               </span>
             )}
+            <span className="text-slate-500">{APP_VERSION}</span>
           </div>
         </header>
 
