@@ -978,7 +978,7 @@ export function ForwardLedgerView({
             <p className="text-xs text-slate-400 max-w-xl mx-auto leading-relaxed">
               {ledger && ledger.entries.length > 0
                 ? 'Try switching back to All or clearing the search filter.'
-                : 'The headless server worker polls live pro drafts every 15 seconds. The instant a Polymarket-listed map hits 10/10 drafted heroes before minute 4, it snapshots the real CLOB L2 orderbook (best ask, bid, depth, and VWAP), logs the model fair price to disk, and settles automatically once the match finishes on OpenDota.'}
+                : 'The headless server worker polls live pro drafts every 15 seconds. The instant a Polymarket-listed map hits 10/10 drafted heroes before the 2-minute mark, it snapshots the real CLOB L2 orderbook (best ask, bid, depth, and VWAP), logs the model fair price to disk, sizes bets dynamically off your compounding bankroll, and settles automatically once the match finishes on OpenDota.'}
             </p>
             {(!ledger || ledger.entries.length === 0) && (
               <div className="pt-2">

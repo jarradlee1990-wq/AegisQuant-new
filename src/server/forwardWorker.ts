@@ -663,9 +663,9 @@ export class ForwardLedgerWorker {
           continue;
         }
 
-        // Only capture right after Pick 10 locks (pre-horn or first 4 minutes of game clock)
+        // Only capture right after Pick 10 locks (pre-horn or before the 2-minute mark)
         // Never capture mid-game live odds after first blood / laning phase shifts prices
-        if (live.game_time > 240) {
+        if (live.game_time > 120) {
           skippedInProgress++;
           continue;
         }
@@ -920,7 +920,7 @@ export class ForwardLedgerWorker {
         if (capturedNow > 0) parts.push(`${capturedNow} newly frozen at Pick 10`);
         if (alreadyCaptured > 0) parts.push(`${alreadyCaptured} already locked`);
         if (skippedIncomplete > 0) parts.push(`${skippedIncomplete} still drafting`);
-        if (skippedInProgress > 0) parts.push(`${skippedInProgress} mid-game (>4m)`);
+        if (skippedInProgress > 0) parts.push(`${skippedInProgress} past 2m cutoff`);
       }
       this.runtime.lastScanNote = parts.join(' · ');
 
@@ -1366,7 +1366,7 @@ export class ForwardLedgerWorker {
           feat.ratingUncertainty
         );
         quickModelRadProb = roundTo(evalRes.radiant.modelProb, 4);
-        if (hasFullDraft) {
+        if (hasFullDraft && live.game_time <= 120) {
           quickRecommendation = evalRes.recommendation;
           quickEvPct = roundTo(evalRes.bestEvPct, 2);
         }
