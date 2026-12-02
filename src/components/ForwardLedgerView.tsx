@@ -12,11 +12,12 @@ import {
   Server,
   Unlock,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
-  AreaChart,
   CartesianGrid,
+  ComposedChart,
+  Line,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -30,13 +31,13 @@ import {
   triggerForwardSettle,
   updateForwardConfig,
 } from '../services/openDotaClient';
-import type { ForwardLedgerEntry, ForwardLedgerResponse, HeroStat } from '../types/dota';
+import type { ForwardLedgerEntry, ForwardLedgerResponse } from '../types/dota';
 
 type FilterMode = 'all' | 'bets' | 'pending' | 'settled' | 'passed';
 
 interface ForwardLedgerViewProps {
-  heroes: HeroStat[];
-  onLedgerSummaryChange?: (summary: { pending: number; total: number }) => void;
+  initialLedger?: ForwardLedgerResponse | null;
+  onLedgerUpdated?: (ledger: ForwardLedgerResponse) => void;
 }
 
 const AWS_RUNBOOK_SNIPPET = `# 1. Launch Ubuntu 24.04 EC2 (t3.small) in AWS eu-west-2 (London)
@@ -105,9 +106,12 @@ function formatBookSourceLabel(source: 'clob-l2' | 'gamma-bbo' | 'mid-fallback')
   return 'Mid +1¢';
 }
 
-export function ForwardLedgerView({ heroes, onLedgerSummaryChange }: ForwardLedgerViewProps) {
-  const [ledger, setLedger] = useState<ForwardLedgerResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+export function ForwardLedgerView({
+  initialLedger = null,
+  onLedgerUpdated,
+}: ForwardLedgerViewProps) {
+  const [ledger, setLedger] = useState<ForwardLedgerResponse | null>(initialLedger);
+  const [loading, setLoading] = useState(!initialLedger);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -119,16 +123,15 @@ export function ForwardLedgerView({ heroes, onLedgerSummaryChange }: ForwardLedg
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const [bankrollInput, setBankrollInput] = useState('1000');
-  const [minEvInput, setMinEvInput] = useState('4.0');
+  const [bankrollInput, setBankrollInput] = useState(
+    initialLedger ? String(initialLedger.config.startingBankroll) : '1000'
+  );
+  const [minEvInput, setMinEvInput] = useState(
+    initialLedger ? String(initialLedger.config.minEvPct) : '4.0'
+  );
   const [showAwsGuide, setShowAwsGuide] = useState(false);
   const [copiedAws, setCopiedAws] = useState(false);
-
-  const heroNameMap = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const h of heroes) map.set(h.id, h.localized_name);
-    return map;
-  }, [heroes]);
+  const [chartMode, setChartMode] = useState<'pnl' | 'bankroll'>('pnl');
 
   const applyLedgerUpdate = useCallback(
     (data: ForwardLedgerResponse, syncInputs = false) => {
@@ -137,12 +140,9 @@ export function ForwardLedgerView({ heroes, onLedgerSummaryChange }: ForwardLedg
         setBankrollInput(String(data.config.startingBankroll));
         setMinEvInput(String(data.config.minEvPct));
       }
-      onLedgerSummaryChange?.({
-        pending: data.stats.pendingCount,
-        total: data.stats.totalCaptured,
-      });
+      onLedgerUpdated?.(data);
     },
-    [onLedgerSummaryChange]
+    [onLedgerUpdated]
   );
 
   const loadLedger = useCallback(
@@ -161,11 +161,15 @@ export function ForwardLedgerView({ heroes, onLedgerSummaryChange }: ForwardLedg
     [applyLedgerUpdate]
   );
 
+  const hasInitialLedgerRef = useRef(Boolean(initialLedger));
+
   useEffect(() => {
-    void loadLedger(false);
+    void loadLedger(hasInitialLedgerRef.current);
     const interval = setInterval(() => {
-      void loadLedger(true);
-    }, 15000);
+      if (document.visibilityState === 'visible') {
+        void loadLedger(true);
+      }
+    }, 30000);
     return () => clearInterval(interval);
   }, [loadLedger]);
 
@@ -338,7 +342,7 @@ export function ForwardLedgerView({ heroes, onLedgerSummaryChange }: ForwardLedg
 
   const formatDraftHeroes = (ids: number[]) =>
     ids
-      .map((id) => heroNameMap.get(id) ?? `#${id}`)
+      .map((id) => ledger?.heroNames?.[id] ?? `#${id}`)
       .join(', ');
 
   return (
@@ -621,79 +625,305 @@ export function ForwardLedgerView({ heroes, onLedgerSummaryChange }: ForwardLedg
         </section>
       )}
 
-      {/* Paper Bankroll Equity Curve */}
-      {ledger && ledger.equityCurve.length > 1 && (
-        <section className="bg-[#111827] border border-slate-800 rounded-lg p-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
-            <div>
-              <h2 className="text-sm font-semibold text-slate-100">
-                Out-of-Sample Paper Bankroll Equity Curve
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Settled Pick-10 signals priced against live Polymarket CLOB ask liquidity at game start
-              </p>
+      {/* Always-Visible Forward Paper PnL & $1,000 Bankroll Chart */}
+      {ledger && (() => {
+        const startBankroll = ledger.config.startingBankroll;
+        const settledBetCount = ledger.stats.betsSettled;
+        const pendingBets = ledger.entries.filter(
+          (e) => e.pickSide !== 'Pass' && e.status === 'pending'
+        );
+        const pendingStakeUsd = pendingBets.reduce((acc, e) => acc + e.intendedStakeUsd, 0);
+        const pendingEvUsd = pendingBets.reduce(
+          (acc, e) => acc + e.intendedStakeUsd * (e.evPct / 100),
+          0
+        );
+
+        const chartData =
+          ledger.equityCurve.length > 1
+            ? ledger.equityCurve
+            : [
+                ledger.equityCurve[0] ?? {
+                  idx: 0,
+                  label: 'Start',
+                  capturedAt: ledger.runtime.startedAt,
+                  bankroll: startBankroll,
+                  pnl: 0,
+                  cumulativePnl: 0,
+                  expectedPnl: 0,
+                  expectedBankroll: startBankroll,
+                  stakeUsd: 0,
+                  pickTeam: 'Initial Bankroll',
+                  fillPrice: null,
+                  evPct: 0,
+                  won: null,
+                  matchup: `Starting Bankroll ($${Math.round(startBankroll).toLocaleString('en-US')})`,
+                },
+                {
+                  idx: 1,
+                  label: 'Now',
+                  capturedAt: Date.now(),
+                  bankroll: startBankroll,
+                  pnl: 0,
+                  cumulativePnl: 0,
+                  expectedPnl: 0,
+                  expectedBankroll: startBankroll,
+                  stakeUsd: 0,
+                  pickTeam: 'Awaiting Settlement',
+                  fillPrice: null,
+                  evPct: 0,
+                  won: null,
+                  matchup:
+                    pendingBets.length > 0
+                      ? `${pendingBets.length} open bet${pendingBets.length === 1 ? '' : 's'} (${formatUsd(pendingStakeUsd)} staked)`
+                      : 'Awaiting first settled taken bet',
+                },
+              ];
+
+        const isPositive = ledger.stats.netPnlUsd >= 0;
+        const strokeColor = isPositive ? '#10b981' : '#f43f5e';
+        const realizedKey = chartMode === 'pnl' ? 'cumulativePnl' : 'bankroll';
+        const expectedKey = chartMode === 'pnl' ? 'expectedPnl' : 'expectedBankroll';
+        const baselineVal = chartMode === 'pnl' ? 0 : startBankroll;
+        const lastExpectedPnl = chartData[chartData.length - 1]?.expectedPnl ?? 0;
+
+        // Compute clean symmetric Y-axis bounds when flat at $0 / $1,000 so baseline is centered cleanly
+        const yDomain: [number | 'auto', number | 'auto'] =
+          settledBetCount === 0
+            ? chartMode === 'pnl'
+              ? [-100, 100]
+              : [Math.max(0, startBankroll - 100), startBankroll + 100]
+            : ['auto', 'auto'];
+
+        return (
+          <section className="bg-[#111827] border border-slate-800 rounded-lg p-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Paper PnL Curve ({formatUsd(startBankroll)} Starting Bankroll)
+                  </h2>
+                  <span
+                    className={`text-xs font-mono tabular-nums font-semibold ${
+                      ledger.stats.netPnlUsd > 0
+                        ? 'text-emerald-400'
+                        : ledger.stats.netPnlUsd < 0
+                        ? 'text-rose-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {formatUsd(ledger.stats.netPnlUsd, true)} ({ledger.stats.netReturnPct >= 0 ? '+' : ''}
+                    {ledger.stats.netReturnPct.toFixed(1)}%)
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Compounding paper PnL across all Pick-10 bets recommended by the model (EV ≥{' '}
+                  {ledger.config.minEvPct.toFixed(1)}%, {ledger.config.kellyMultiplier}x Kelly, max{' '}
+                  {ledger.config.maxStakePct}% stake) filled at live Polymarket CLOB asks
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums text-slate-400">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="w-2.5 h-0.5 inline-block"
+                      style={{ backgroundColor: strokeColor }}
+                    />
+                    <span>Realized</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-0.5 inline-block bg-amber-400" />
+                    <span>Expected EV ({formatUsd(lastExpectedPnl, true)})</span>
+                  </span>
+                </div>
+
+                <div className="inline-flex p-0.5 bg-[#0B0F17] border border-slate-800 rounded-md text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setChartMode('pnl')}
+                    className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                      chartMode === 'pnl'
+                        ? 'bg-slate-800 text-amber-400'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Cumulative PnL ($)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartMode('bankroll')}
+                    className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                      chartMode === 'bankroll'
+                        ? 'bg-slate-800 text-amber-400'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Bankroll ($)
+                  </button>
+                </div>
+              </div>
             </div>
-            <div className="text-xs font-mono tabular-nums text-slate-400">
-              Staked {formatUsd(ledger.stats.totalStakedUsd)} · ROI p={ledger.stats.roiPValue.toFixed(3)}
+
+            <div className="h-60 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={chartData} margin={{ top: 10, right: 12, left: 4, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="forwardPnlFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor={strokeColor} stopOpacity={0.28} />
+                      <stop offset="95%" stopColor={strokeColor} stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    tick={{ fill: '#94a3b8', fontSize: 11 }}
+                    axisLine={{ stroke: '#334155' }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    tick={{ fill: '#94a3b8', fontSize: 11 }}
+                    axisLine={false}
+                    tickLine={false}
+                    domain={yDomain}
+                    tickFormatter={(v: number) =>
+                      chartMode === 'pnl'
+                        ? `${v > 0 ? '+' : v < 0 ? '-' : ''}$${Math.abs(Math.round(v))}`
+                        : `$${Math.round(v)}`
+                    }
+                    width={62}
+                  />
+                  <Tooltip
+                    content={({ active, payload }) => {
+                      if (!active || !payload?.length) return null;
+                      const pt = payload[0]?.payload as (typeof chartData)[number] | undefined;
+                      if (!pt) return null;
+                      return (
+                        <div className="bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-xs shadow-lg space-y-1">
+                          <div className="font-semibold text-slate-100">{pt.matchup}</div>
+                          <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                            {pt.label}
+                            {pt.stakeUsd > 0 && (
+                              <>
+                                {' · '}Buy {pt.pickTeam}
+                                {pt.fillPrice !== null ? ` @ ${formatCents(pt.fillPrice)}` : ''}
+                              </>
+                            )}
+                          </div>
+                          <div className="pt-1 border-t border-slate-800 grid grid-cols-2 gap-x-4 gap-y-0.5 font-mono tabular-nums">
+                            <span className="text-slate-400">Cumulative PnL</span>
+                            <span
+                              className={`text-right font-semibold ${
+                                pt.cumulativePnl > 0
+                                  ? 'text-emerald-400'
+                                  : pt.cumulativePnl < 0
+                                  ? 'text-rose-400'
+                                  : 'text-slate-200'
+                              }`}
+                            >
+                              {formatUsd(pt.cumulativePnl, true)}
+                            </span>
+                            <span className="text-slate-400">Paper Bankroll</span>
+                            <span className="text-right text-slate-100">
+                              {formatUsd(pt.bankroll)}
+                            </span>
+                            <span className="text-slate-400">Expected EV PnL</span>
+                            <span className="text-right text-amber-400">
+                              {formatUsd(pt.expectedPnl, true)}
+                            </span>
+                            {pt.stakeUsd > 0 && (
+                              <>
+                                <span className="text-slate-400">Trade Result</span>
+                                <span
+                                  className={`text-right ${
+                                    pt.won ? 'text-emerald-400' : 'text-rose-400'
+                                  }`}
+                                >
+                                  {pt.won ? 'Won' : 'Lost'} {formatUsd(pt.pnl, true)} ({formatUsd(pt.stakeUsd)} stake)
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }}
+                  />
+                  <ReferenceLine
+                    y={baselineVal}
+                    stroke="#64748b"
+                    strokeDasharray="4 4"
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey={realizedKey}
+                    stroke={strokeColor}
+                    strokeWidth={2}
+                    fill="url(#forwardPnlFill)"
+                    dot={(dotProps) => {
+                      const { cx, cy, payload } = dotProps as {
+                        cx?: number;
+                        cy?: number;
+                        payload?: (typeof chartData)[number];
+                      };
+                      if (
+                        cx === undefined ||
+                        cy === undefined ||
+                        !payload ||
+                        payload.won === null
+                      ) {
+                        return <g key={`empty-${payload?.idx ?? 0}`} />;
+                      }
+                      return (
+                        <circle
+                          key={`dot-${payload.idx}`}
+                          cx={cx}
+                          cy={cy}
+                          r={3.5}
+                          fill={payload.won ? '#10b981' : '#f43f5e'}
+                          stroke="#0B0F17"
+                          strokeWidth={1.5}
+                        />
+                      );
+                    }}
+                    activeDot={{ r: 5, stroke: '#0B0F17', strokeWidth: 2 }}
+                  />
+                  {settledBetCount > 0 && (
+                    <Line
+                      type="monotone"
+                      dataKey={expectedKey}
+                      stroke="#f59e0b"
+                      strokeWidth={1.5}
+                      strokeDasharray="4 4"
+                      dot={false}
+                    />
+                  )}
+                </ComposedChart>
+              </ResponsiveContainer>
             </div>
-          </div>
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={ledger.equityCurve} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="forwardEquityFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#10b981" stopOpacity={0.28} />
-                    <stop offset="95%" stopColor="#10b981" stopOpacity={0.02} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
-                <XAxis
-                  dataKey="label"
-                  tick={{ fill: '#94a3b8', fontSize: 11 }}
-                  axisLine={{ stroke: '#334155' }}
-                  tickLine={false}
-                />
-                <YAxis
-                  tick={{ fill: '#94a3b8', fontSize: 11 }}
-                  axisLine={false}
-                  tickLine={false}
-                  domain={['auto', 'auto']}
-                  tickFormatter={(v: number) => `$${Math.round(v)}`}
-                  width={56}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0B0F17',
-                    border: '1px solid #334155',
-                    borderRadius: '6px',
-                    fontSize: '12px',
-                  }}
-                  formatter={(value) => [
-                    formatUsd(typeof value === 'number' ? value : Number(value ?? 0)),
-                    'Paper Bankroll',
-                  ]}
-                  labelFormatter={(_label, payload) => {
-                    const row = payload?.[0]?.payload as { matchup?: string; label?: string } | undefined;
-                    return row?.matchup ? `${row.matchup} (${row.label})` : String(_label);
-                  }}
-                />
-                <ReferenceLine
-                  y={ledger.config.startingBankroll}
-                  stroke="#64748b"
-                  strokeDasharray="4 4"
-                />
-                <Area
-                  type="monotone"
-                  dataKey="bankroll"
-                  stroke="#10b981"
-                  strokeWidth={2}
-                  fill="url(#forwardEquityFill)"
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </section>
-      )}
+
+            <div className="mt-3 pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums text-slate-400">
+              <div>
+                {settledBetCount > 0 ? (
+                  <span>
+                    {settledBetCount} settled bet{settledBetCount === 1 ? '' : 's'} ({ledger.stats.betsWon}W–
+                    {ledger.stats.betsLost}L) · Staked {formatUsd(ledger.stats.totalStakedUsd)} · Max DD{' '}
+                    {ledger.stats.maxDrawdownPct.toFixed(1)}% · ROI p={ledger.stats.roiPValue.toFixed(3)}
+                  </span>
+                ) : (
+                  <span className="font-sans text-slate-400">
+                    Baseline initialized at {formatUsd(startBankroll)} — settled recommended bets will plot automatically as maps conclude on OpenDota.
+                  </span>
+                )}
+              </div>
+              {pendingBets.length > 0 && (
+                <div className="text-amber-400">
+                  {pendingBets.length} open bet{pendingBets.length === 1 ? '' : 's'} ·{' '}
+                  {formatUsd(pendingStakeUsd)} staked (Exp {formatUsd(pendingEvUsd, true)} EV)
+                </div>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Captured Pick-10 Forward Ledger Table */}
       <section className="bg-[#111827] border border-slate-800 rounded-lg overflow-hidden">

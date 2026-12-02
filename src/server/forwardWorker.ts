@@ -26,6 +26,12 @@ import type {
   ForwardModelState,
   ForwardOrderbookSideSnapshot,
   ForwardWorkerRuntime,
+  GameBoardHeroMeta,
+  GameBoardLiveItem,
+  GameBoardResponse,
+  GameBoardUpcomingItem,
+  GameEvaluationRequest,
+  GameEvaluationResponse,
   HeroStat,
   LiveOpenDotaMatch,
   PlayerSlotAssignment,
@@ -278,6 +284,7 @@ export class ForwardLedgerWorker {
   private neuralNet = new DotaMatchNeuralNet();
   private kb: SeasonKnowledgeBase | null = null;
   private teams: ProTeam[] = [];
+  private heroes: HeroStat[] = [];
   private modelState: ForwardModelState = {
     ready: false,
     training: false,
@@ -511,6 +518,7 @@ export class ForwardLedgerWorker {
       this.neuralNet = net;
       this.kb = kb;
       this.teams = teams;
+      this.heroes = heroes;
       this.refreshLearnedBeta();
 
       const trainedAt = Date.now();
@@ -1122,6 +1130,7 @@ export class ForwardLedgerWorker {
     let totalStakedUsd = 0;
     let peakBankroll = this.config.startingBankroll;
     let maxDrawdownPct = 0;
+    let runningExpectedPnl = 0;
 
     const equityCurve: ForwardEquityPoint[] = [
       {
@@ -1130,16 +1139,27 @@ export class ForwardLedgerWorker {
         capturedAt: chronological[0]?.capturedAt ?? this.runtime.startedAt,
         bankroll: roundTo(this.config.startingBankroll, 2),
         pnl: 0,
-        matchup: 'Initial Paper Bankroll',
+        cumulativePnl: 0,
+        expectedPnl: 0,
+        expectedBankroll: roundTo(this.config.startingBankroll, 2),
+        stakeUsd: 0,
+        pickTeam: 'Initial Bankroll',
+        fillPrice: null,
+        evPct: 0,
+        won: null,
+        matchup: `Starting Bankroll ($${Math.round(this.config.startingBankroll).toLocaleString('en-US')})`,
       },
     ];
 
     for (const e of betsSettled) {
       totalStakedUsd += e.intendedStakeUsd;
+      runningExpectedPnl += e.intendedStakeUsd * (e.evPct / 100);
       if (e.bankrollAfter > peakBankroll) peakBankroll = e.bankrollAfter;
       const dd = peakBankroll > 0 ? ((peakBankroll - e.bankrollAfter) / peakBankroll) * 100 : 0;
       if (dd > maxDrawdownPct) maxDrawdownPct = dd;
 
+      const cumulativePnl = roundTo(e.bankrollAfter - this.config.startingBankroll, 2);
+      const expectedPnl = roundTo(runningExpectedPnl, 2);
       const dtLabel = new Date(e.capturedAt).toLocaleString('en-US', {
         month: 'short',
         day: 'numeric',
@@ -1153,6 +1173,14 @@ export class ForwardLedgerWorker {
         capturedAt: e.capturedAt,
         bankroll: e.bankrollAfter,
         pnl: e.pnlUsd,
+        cumulativePnl,
+        expectedPnl,
+        expectedBankroll: roundTo(this.config.startingBankroll + expectedPnl, 2),
+        stakeUsd: e.intendedStakeUsd,
+        pickTeam: e.pickTeam,
+        fillPrice: e.fillPrice,
+        evPct: e.evPct,
+        won: e.won,
         matchup: `${e.radiantName} vs ${e.direName}${e.mapNumber ? ` (G${e.mapNumber})` : ''}`,
       });
     }
@@ -1219,6 +1247,13 @@ export class ForwardLedgerWorker {
       marketLogLoss: roundTo(diagnostics.marketLogLoss, 4),
     };
 
+    const heroNames: Record<number, string> = {};
+    if (this.kb) {
+      for (const [id, hero] of this.kb.heroMap.entries()) {
+        heroNames[id] = hero.localized_name;
+      }
+    }
+
     return {
       config: { ...this.config },
       modelState: { ...this.modelState },
@@ -1226,6 +1261,491 @@ export class ForwardLedgerWorker {
       stats,
       equityCurve,
       entries: [...chronological].reverse(), // Newest first for table display
+      heroNames,
+    };
+  }
+
+  public async getGameBoard(forceRefresh = false): Promise<GameBoardResponse> {
+    await this.loadFromDisk();
+    if (!this.modelState.ready && !this.trainInFlight) {
+      void this.retrainModel(false, false);
+    }
+
+    const [liveMatches, polyEvents] = await Promise.all([
+      this.deps.fetchLiveMatches(forceRefresh).catch(() => [] as LiveOpenDotaMatch[]),
+      this.deps.fetchPolymarketEvents(forceRefresh).catch(() => [] as PolymarketEvent[]),
+    ]);
+
+    const liveGames: GameBoardLiveItem[] = [];
+    const liveEventIds = new Set<string>();
+
+    for (const live of liveMatches) {
+      const matched = findMatchingPolymarketEvent(
+        live.radiant_name,
+        live.dire_name,
+        polyEvents,
+        'map',
+        live.map_number
+      );
+      if (!matched) continue;
+
+      const { event, market, swapped } = matched;
+      liveEventIds.add(event.id);
+
+      const radPlayersRaw = live.players.filter((p) => p.team === 0).slice(0, 5);
+      const direPlayersRaw = live.players.filter((p) => p.team === 1).slice(0, 5);
+      const radHeroes = radPlayersRaw.map((p) => p.hero_id).filter((h) => h > 0);
+      const direHeroes = direPlayersRaw.map((p) => p.hero_id).filter((h) => h > 0);
+      const pickedCount = radHeroes.length + direHeroes.length;
+
+      const resolvedRadTeamId =
+        live.radiant_team_id || matchProTeamByName(live.radiant_name, this.teams)?.team_id || 0;
+      const resolvedDireTeamId =
+        live.dire_team_id || matchProTeamByName(live.dire_name, this.teams)?.team_id || 0;
+
+      const marketMidRad = roundTo(clampNumber(swapped ? market.prices[1] : market.prices[0], 0.01, 0.99), 4);
+      const marketMidDire = roundTo(clampNumber(swapped ? market.prices[0] : market.prices[1], 0.01, 0.99), 4);
+
+      const radTokenId = market.clobTokenIds ? (swapped ? market.clobTokenIds[1] : market.clobTokenIds[0]) : null;
+      const direTokenId = market.clobTokenIds ? (swapped ? market.clobTokenIds[0] : market.clobTokenIds[1]) : null;
+      const radBestBid = !swapped ? market.bestBid : market.bestAsk !== null ? roundTo(1 - market.bestAsk, 4) : null;
+      const radBestAsk = !swapped ? market.bestAsk : market.bestBid !== null ? roundTo(1 - market.bestBid, 4) : null;
+      const direBestBid = swapped ? market.bestBid : market.bestAsk !== null ? roundTo(1 - market.bestAsk, 4) : null;
+      const direBestAsk = swapped ? market.bestAsk : market.bestBid !== null ? roundTo(1 - market.bestBid, 4) : null;
+
+      let quickModelRadProb: number | null = null;
+      let quickRecommendation: GameBoardLiveItem['quickRecommendation'] = null;
+      let quickEvPct: number | null = null;
+
+      if (this.modelState.ready && this.kb) {
+        const radSlots: PlayerSlotAssignment[] = Array.from({ length: 5 }, (_, i) => ({
+          accountId: radPlayersRaw[i]?.account_id ?? null,
+          playerName: radPlayersRaw[i]?.name || `Radiant ${i + 1}`,
+          heroId: radPlayersRaw[i]?.hero_id > 0 ? radPlayersRaw[i].hero_id : null,
+        }));
+        const direSlots: PlayerSlotAssignment[] = Array.from({ length: 5 }, (_, i) => ({
+          accountId: direPlayersRaw[i]?.account_id ?? null,
+          playerName: direPlayersRaw[i]?.name || `Dire ${i + 1}`,
+          heroId: direPlayersRaw[i]?.hero_id > 0 ? direPlayersRaw[i].hero_id : null,
+        }));
+
+        const feat = buildLiveMatchFeatures(
+          {
+            radiantTeamId: resolvedRadTeamId || null,
+            direTeamId: resolvedDireTeamId || null,
+            radiantProfile: null,
+            direProfile: null,
+            headToHead: null,
+            radiantSlots: radSlots,
+            direSlots: direSlots,
+            livePlayerPerf: {},
+            liveHeroMatchups: {},
+          },
+          this.kb
+        );
+
+        const detail = this.neuralNet.predictDetail(feat.featureVector);
+        const askRad = radBestAsk ?? Math.min(0.99, marketMidRad + 0.01);
+        const askDire = direBestAsk ?? Math.min(0.99, marketMidDire + 0.01);
+        const hasFullDraft = radHeroes.length === 5 && direHeroes.length === 5;
+        const evalRes = evaluatePolymarketOdds(
+          detail.radiantProb,
+          askRad,
+          askDire,
+          market.marketType,
+          {
+            ...DEFAULT_RISK_SETTINGS,
+            draftResidualBeta: this.modelState.learnedBeta,
+            minEvPct: this.config.minEvPct,
+            kellyMultiplier: this.config.kellyMultiplier,
+            maxStakePct: this.config.maxStakePct,
+            takerFeePct: 0,
+          },
+          hasFullDraft && market.marketType === 'map' ? detail.draftResidualLogit : null,
+          detail.ensembleStd,
+          feat.ratingUncertainty
+        );
+        quickModelRadProb = roundTo(evalRes.radiant.modelProb, 4);
+        if (hasFullDraft) {
+          quickRecommendation = evalRes.recommendation;
+          quickEvPct = roundTo(evalRes.bestEvPct, 2);
+        }
+      }
+
+      liveGames.push({
+        id: `live_${live.match_id}_${market.id}`,
+        matchId: live.match_id,
+        source: live.source === 'Hawk.live' ? 'Hawk.live' : 'OpenDota',
+        leagueName: live.league_name || event.title || 'Pro Dota 2',
+        mapNumber: live.map_number ?? null,
+        seriesScore: live.series_score ?? null,
+        bestOf: live.best_of ?? null,
+        gameTime: Math.max(0, Math.round(live.game_time)),
+        radiantTeamId: resolvedRadTeamId,
+        direTeamId: resolvedDireTeamId,
+        radiantName: live.radiant_name,
+        direName: live.dire_name,
+        radiantScore: live.radiant_score,
+        direScore: live.dire_score,
+        radiantLead: live.radiant_lead,
+        radiantHeroes: radHeroes,
+        direHeroes: direHeroes,
+        radiantPlayers: Array.from({ length: 5 }, (_, i) => ({
+          accountId: radPlayersRaw[i]?.account_id ?? null,
+          name: radPlayersRaw[i]?.name || `Radiant ${i + 1}`,
+          heroId: radPlayersRaw[i]?.hero_id || 0,
+        })),
+        direPlayers: Array.from({ length: 5 }, (_, i) => ({
+          accountId: direPlayersRaw[i]?.account_id ?? null,
+          name: direPlayersRaw[i]?.name || `Dire ${i + 1}`,
+          heroId: direPlayersRaw[i]?.hero_id || 0,
+        })),
+        pickedCount,
+        polymarketEventTitle: event.title,
+        polymarketMarketLabel: market.label,
+        polymarketMarketId: market.id,
+        marketType: market.marketType,
+        marketMidRad,
+        marketMidDire,
+        radTokenId,
+        direTokenId,
+        radBestBid,
+        radBestAsk,
+        direBestBid,
+        direBestAsk,
+        liquidity: market.liquidity,
+        volume: market.volume,
+        quickModelRadProb,
+        quickRecommendation,
+        quickEvPct,
+      });
+    }
+
+    // Build upcoming Polymarket games board (all active Polymarket Dota 2 events)
+    const upcomingGames: GameBoardUpcomingItem[] = [];
+    for (const ev of polyEvents) {
+      if (ev.markets.length === 0) continue;
+      const primary = ev.markets[0];
+      const [teamAName, teamBName] = primary.outcomes;
+      const teamA = matchProTeamByName(teamAName, this.teams);
+      const teamB = matchProTeamByName(teamBName, this.teams);
+      const teamAId = teamA?.team_id ?? 0;
+      const teamBId = teamB?.team_id ?? 0;
+
+      let teamAElo = teamA?.rating ?? 1200;
+      let teamBElo = teamB?.rating ?? 1200;
+      let teamAWinRate = 0.5;
+      let teamBWinRate = 0.5;
+      let preDraftTeamAProb = 1 / (1 + Math.pow(10, (teamBElo - teamAElo) / 400));
+
+      if (this.modelState.ready && this.kb) {
+        const emptySlots: PlayerSlotAssignment[] = Array.from({ length: 5 }, (_, i) => ({
+          accountId: null,
+          playerName: `Player ${i + 1}`,
+          heroId: null,
+        }));
+        const feat = buildLiveMatchFeatures(
+          {
+            radiantTeamId: teamAId || null,
+            direTeamId: teamBId || null,
+            radiantProfile: null,
+            direProfile: null,
+            headToHead: null,
+            radiantSlots: emptySlots,
+            direSlots: emptySlots,
+            livePlayerPerf: {},
+            liveHeroMatchups: {},
+          },
+          this.kb
+        );
+        teamAElo = Math.round(feat.teamSummary.radiantElo);
+        teamBElo = Math.round(feat.teamSummary.direElo);
+        teamAWinRate = roundTo(feat.teamSummary.radiantSeasonWinRate, 4);
+        teamBWinRate = roundTo(feat.teamSummary.direSeasonWinRate, 4);
+        preDraftTeamAProb = roundTo(this.neuralNet.predictDetail(feat.featureVector).radiantProb, 4);
+      }
+
+      const markets = ev.markets.map((m) => {
+        const aligned = teamNamesMatch(m.outcomes[0], teamAName);
+        const priceA = aligned ? m.prices[0] : m.prices[1];
+        const priceB = aligned ? m.prices[1] : m.prices[0];
+        const tokenA = m.clobTokenIds ? (aligned ? m.clobTokenIds[0] : m.clobTokenIds[1]) : null;
+        const tokenB = m.clobTokenIds ? (aligned ? m.clobTokenIds[1] : m.clobTokenIds[0]) : null;
+        const bestBidA = aligned
+          ? m.bestBid
+          : m.bestAsk !== null
+          ? roundTo(1 - m.bestAsk, 4)
+          : null;
+        const bestAskA = aligned
+          ? m.bestAsk
+          : m.bestBid !== null
+          ? roundTo(1 - m.bestBid, 4)
+          : null;
+        return {
+          id: m.id,
+          label: m.label,
+          marketType: m.marketType,
+          priceA: roundTo(priceA, 4),
+          priceB: roundTo(priceB, 4),
+          tokenA,
+          tokenB,
+          bestBidA,
+          bestAskA,
+          liquidity: m.liquidity,
+          volume: m.volume,
+        };
+      });
+
+      const totalLiquidity = markets.reduce((acc, m) => acc + m.liquidity, 0);
+      const totalVolume = markets.reduce((acc, m) => acc + m.volume, 0);
+
+      upcomingGames.push({
+        id: `ev_${ev.id}`,
+        eventId: ev.id,
+        eventTitle: ev.title,
+        startTime: ev.startTime,
+        teamAName,
+        teamBName,
+        teamAId,
+        teamBId,
+        teamAElo,
+        teamBElo,
+        teamAWinRate,
+        teamBWinRate,
+        preDraftTeamAProb,
+        markets,
+        totalLiquidity: roundTo(totalLiquidity, 2),
+        totalVolume: roundTo(totalVolume, 2),
+      });
+    }
+
+    upcomingGames.sort((a, b) => {
+      const aLive = liveEventIds.has(a.eventId) ? 1 : 0;
+      const bLive = liveEventIds.has(b.eventId) ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      const ta = a.startTime ? Date.parse(a.startTime) : Number.MAX_SAFE_INTEGER;
+      const tb = b.startTime ? Date.parse(b.startTime) : Number.MAX_SAFE_INTEGER;
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return b.totalLiquidity - a.totalLiquidity;
+    });
+
+    const heroes: GameBoardHeroMeta[] = this.heroes.map((h) => ({
+      id: h.id,
+      localized_name: h.localized_name,
+      primary_attr: h.primary_attr,
+      roles: h.roles,
+      img: h.img,
+    }));
+
+    return {
+      fetchedAt: Date.now(),
+      modelReady: this.modelState.ready,
+      modelVersionTag: this.modelState.modelVersionTag,
+      patchName: this.modelState.patchName,
+      learnedBeta: this.modelState.learnedBeta,
+      mapSideStats: this.kb?.mapSideStats ?? null,
+      liveGames,
+      upcomingGames,
+      heroes,
+    };
+  }
+
+  public async evaluateGameDetail(req: GameEvaluationRequest): Promise<GameEvaluationResponse> {
+    await this.loadFromDisk();
+    if (!this.modelState.ready || !this.kb) {
+      await this.retrainModel(false, false);
+    }
+    if (!this.modelState.ready || !this.kb) {
+      throw new Error('Model is still initializing. Please try again in a few seconds.');
+    }
+
+    const radiantName = String(req.radiantName || 'Radiant').trim().slice(0, 80);
+    const direName = String(req.direName || 'Dire').trim().slice(0, 80);
+
+    const resolvedRadTeamId =
+      (typeof req.radiantTeamId === 'number' && req.radiantTeamId > 0 ? req.radiantTeamId : null) ??
+      matchProTeamByName(radiantName, this.teams)?.team_id ??
+      null;
+    const resolvedDireTeamId =
+      (typeof req.direTeamId === 'number' && req.direTeamId > 0 ? req.direTeamId : null) ??
+      matchProTeamByName(direName, this.teams)?.team_id ??
+      null;
+
+    const cleanHeroes = (arr: unknown): number[] =>
+      Array.isArray(arr)
+        ? arr
+            .slice(0, 5)
+            .map((v) => Number(v))
+            .filter((n) => Number.isInteger(n) && n >= 0 && n <= 1000)
+        : [];
+
+    const radHeroIds = cleanHeroes(req.radiantHeroes);
+    const direHeroIds = cleanHeroes(req.direHeroes);
+
+    const radSlots: PlayerSlotAssignment[] = Array.from({ length: 5 }, (_, i) => {
+      const p = req.radiantPlayers?.[i];
+      const h = radHeroIds[i] || p?.heroId || 0;
+      return {
+        accountId: typeof p?.accountId === 'number' && p.accountId > 0 ? p.accountId : null,
+        playerName: String(p?.name || `Radiant ${i + 1}`).slice(0, 60),
+        heroId: h > 0 ? h : null,
+      };
+    });
+    const direSlots: PlayerSlotAssignment[] = Array.from({ length: 5 }, (_, i) => {
+      const p = req.direPlayers?.[i];
+      const h = direHeroIds[i] || p?.heroId || 0;
+      return {
+        accountId: typeof p?.accountId === 'number' && p.accountId > 0 ? p.accountId : null,
+        playerName: String(p?.name || `Dire ${i + 1}`).slice(0, 60),
+        heroId: h > 0 ? h : null,
+      };
+    });
+
+    const liveFeat = buildLiveMatchFeatures(
+      {
+        radiantTeamId: resolvedRadTeamId,
+        direTeamId: resolvedDireTeamId,
+        radiantProfile: null,
+        direProfile: null,
+        headToHead: null,
+        radiantSlots: radSlots,
+        direSlots: direSlots,
+        livePlayerPerf: {},
+        liveHeroMatchups: {},
+      },
+      this.kb
+    );
+
+    const explained = this.neuralNet.explainPrediction(liveFeat.featureVector, liveFeat.featureMap);
+    const detail = explained.detail;
+
+    const marketMidRad = clampNumber(
+      typeof req.marketMidRad === 'number' && Number.isFinite(req.marketMidRad)
+        ? req.marketMidRad
+        : 0.5,
+      0.01,
+      0.99
+    );
+    const marketMidDire = clampNumber(
+      typeof req.marketMidDire === 'number' && Number.isFinite(req.marketMidDire)
+        ? req.marketMidDire
+        : 1 - marketMidRad,
+      0.01,
+      0.99
+    );
+
+    const bankrollUsd = clampNumber(
+      typeof req.bankrollUsd === 'number' && Number.isFinite(req.bankrollUsd)
+        ? req.bankrollUsd
+        : this.getCurrentBankroll(),
+      10,
+      1_000_000
+    );
+
+    const marketType: 'map' | 'series' = req.marketType === 'series' ? 'series' : 'map';
+    const hasFullDraft =
+      radSlots.filter((s) => s.heroId && s.heroId > 0).length === 5 &&
+      direSlots.filter((s) => s.heroId && s.heroId > 0).length === 5;
+
+    const safeRadToken =
+      typeof req.radTokenId === 'string' && TOKEN_ID_RE.test(req.radTokenId) ? req.radTokenId : null;
+    const safeDireToken =
+      typeof req.direTokenId === 'string' && TOKEN_ID_RE.test(req.direTokenId) ? req.direTokenId : null;
+
+    const [radBookRes, direBookRes] = await Promise.all([
+      fetchClobOrderbookSide(
+        safeRadToken,
+        Math.max(25, bankrollUsd * 0.05),
+        marketMidRad,
+        typeof req.radBestBid === 'number' ? req.radBestBid : null,
+        typeof req.radBestAsk === 'number' ? req.radBestAsk : null
+      ),
+      fetchClobOrderbookSide(
+        safeDireToken,
+        Math.max(25, bankrollUsd * 0.05),
+        marketMidDire,
+        typeof req.direBestBid === 'number' ? req.direBestBid : null,
+        typeof req.direBestAsk === 'number' ? req.direBestAsk : null
+      ),
+    ]);
+
+    const riskSettings: BettingRiskSettings = {
+      ...DEFAULT_RISK_SETTINGS,
+      draftResidualBeta: this.modelState.learnedBeta,
+      minEvPct: this.config.minEvPct,
+      kellyMultiplier: this.config.kellyMultiplier,
+      maxStakePct: this.config.maxStakePct,
+      takerFeePct: 0,
+    };
+
+    const evalRes = evaluatePolymarketOdds(
+      detail.radiantProb,
+      radBookRes.snapshot.vwapAsk,
+      direBookRes.snapshot.vwapAsk,
+      marketType,
+      riskSettings,
+      hasFullDraft && marketType === 'map' ? detail.draftResidualLogit : null,
+      detail.ensembleStd,
+      liveFeat.ratingUncertainty
+    );
+
+    const activeKellyPct =
+      evalRes.recommendation === 'Buy Radiant'
+        ? evalRes.radiant.quarterKellyPct
+        : evalRes.recommendation === 'Buy Dire'
+        ? evalRes.dire.quarterKellyPct
+        : 0;
+
+    const confidence: GameEvaluationResponse['confidence'] =
+      !hasFullDraft
+        ? 'Low'
+        : detail.ensembleStd < 0.035 && liveFeat.ratingUncertainty < 0.4
+        ? 'High'
+        : detail.ensembleStd < 0.065
+        ? 'Moderate'
+        : 'Low';
+
+    return {
+      evaluatedAt: Date.now(),
+      modelVersionTag: this.modelState.modelVersionTag,
+      patchName: this.modelState.patchName,
+      appliedDraftBeta: evalRes.appliedDraftBeta ?? this.modelState.learnedBeta,
+      hasFullDraft,
+      radiantTeamId: resolvedRadTeamId,
+      direTeamId: resolvedDireTeamId,
+      radiantName,
+      direName,
+      rawModelRadProb: roundTo(detail.radiantProb, 4),
+      rawModelDireProb: roundTo(1 - detail.radiantProb, 4),
+      anchoredRadProb: roundTo(evalRes.radiant.modelProb, 4),
+      anchoredDireProb: roundTo(evalRes.dire.modelProb, 4),
+      logisticProb: roundTo(detail.logisticProb, 4),
+      gbdtProb: roundTo(detail.gbdtProb, 4),
+      neuralProb: roundTo(detail.neuralProb, 4),
+      ensembleStd: roundTo(detail.ensembleStd, 4),
+      ratingUncertainty: roundTo(liveFeat.ratingUncertainty, 4),
+      draftResidualLogit: roundTo(detail.draftResidualLogit, 4),
+      confidence,
+      radiantBook: radBookRes.snapshot,
+      direBook: direBookRes.snapshot,
+      marketMidRad: roundTo(marketMidRad, 4),
+      marketMidDire: roundTo(marketMidDire, 4),
+      recommendation: evalRes.recommendation,
+      passReason: evalRes.passReason,
+      bestEvPct: roundTo(evalRes.bestEvPct, 2),
+      radiantEvPct: roundTo(evalRes.radiant.evPct, 2),
+      direEvPct: roundTo(evalRes.dire.evPct, 2),
+      radiantEdgePct: roundTo(evalRes.radiant.edgePct, 2),
+      direEdgePct: roundTo(evalRes.dire.edgePct, 2),
+      radiantKellyPct: roundTo(evalRes.radiant.quarterKellyPct, 2),
+      direKellyPct: roundTo(evalRes.dire.quarterKellyPct, 2),
+      recommendedStakeUsd: roundTo((bankrollUsd * activeKellyPct) / 100, 2),
+      attributions: explained.attributions,
+      radiantSynergyPairs: liveFeat.radiantSynergyPairs,
+      direSynergyPairs: liveFeat.direSynergyPairs,
+      topCounters: liveFeat.topCounters,
+      playerEvaluations: liveFeat.playerEvaluations,
+      teamSummary: liveFeat.teamSummary,
     };
   }
 

@@ -2,6 +2,9 @@ import type {
   BootstrapPayload,
   ForwardLedgerConfig,
   ForwardLedgerResponse,
+  GameBoardResponse,
+  GameEvaluationRequest,
+  GameEvaluationResponse,
   HeadToHeadResponse,
   HeroMatchupEntry,
   LiveOpenDotaMatch,
@@ -309,6 +312,27 @@ export async function updateForwardConfig(
   }
   return res.json();
 }
+
+export async function fetchGameBoard(refresh = false): Promise<GameBoardResponse> {
+  const qs = refresh ? '?refresh=1' : '';
+  return fetchJson<GameBoardResponse>(`/api/games/board${qs}`);
+}
+
+export async function evaluateGameDetail(
+  payload: GameEvaluationRequest
+): Promise<GameEvaluationResponse> {
+  const res = await fetch('/api/games/evaluate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body?.error || `Match evaluation failed (${res.status})`);
+  }
+  return res.json();
+}
+
 
 
 

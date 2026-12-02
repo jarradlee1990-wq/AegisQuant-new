@@ -656,6 +656,14 @@ export interface ForwardEquityPoint {
   capturedAt: number;
   bankroll: number;
   pnl: number;
+  cumulativePnl: number;
+  expectedPnl: number;
+  expectedBankroll: number;
+  stakeUsd: number;
+  pickTeam: string;
+  fillPrice: number | null;
+  evPct: number;
+  won: boolean | null;
   matchup: string;
 }
 
@@ -666,5 +674,175 @@ export interface ForwardLedgerResponse {
   stats: ForwardLedgerStats;
   equityCurve: ForwardEquityPoint[];
   entries: ForwardLedgerEntry[];
+  heroNames: Record<number, string>;
 }
+
+export interface GameBoardHeroMeta {
+  id: number;
+  localized_name: string;
+  primary_attr: 'str' | 'agi' | 'int' | 'all';
+  roles: string[];
+  img: string;
+}
+
+export interface GameBoardLiveItem {
+  id: string;
+  matchId: string;
+  source: 'Hawk.live' | 'OpenDota';
+  leagueName: string;
+  mapNumber: number | null;
+  seriesScore: string | null;
+  bestOf: number | null;
+  gameTime: number;
+  radiantTeamId: number;
+  direTeamId: number;
+  radiantName: string;
+  direName: string;
+  radiantScore: number;
+  direScore: number;
+  radiantLead: number;
+  radiantHeroes: number[];
+  direHeroes: number[];
+  radiantPlayers: Array<{ accountId: number | null; name: string; heroId: number }>;
+  direPlayers: Array<{ accountId: number | null; name: string; heroId: number }>;
+  pickedCount: number;
+  polymarketEventTitle: string;
+  polymarketMarketLabel: string;
+  polymarketMarketId: string;
+  marketType: 'map' | 'series';
+  marketMidRad: number;
+  marketMidDire: number;
+  radTokenId: string | null;
+  direTokenId: string | null;
+  radBestBid: number | null;
+  radBestAsk: number | null;
+  direBestBid: number | null;
+  direBestAsk: number | null;
+  liquidity: number;
+  volume: number;
+  quickModelRadProb: number | null;
+  quickRecommendation: 'Buy Radiant' | 'Buy Dire' | 'No Edge (Pass)' | null;
+  quickEvPct: number | null;
+}
+
+export interface GameBoardUpcomingItem {
+  id: string;
+  eventId: string;
+  eventTitle: string;
+  startTime: string | null;
+  teamAName: string;
+  teamBName: string;
+  teamAId: number;
+  teamBId: number;
+  teamAElo: number;
+  teamBElo: number;
+  teamAWinRate: number;
+  teamBWinRate: number;
+  preDraftTeamAProb: number;
+  markets: Array<{
+    id: string;
+    label: string;
+    marketType: 'map' | 'series';
+    priceA: number;
+    priceB: number;
+    tokenA: string | null;
+    tokenB: string | null;
+    bestBidA: number | null;
+    bestAskA: number | null;
+    liquidity: number;
+    volume: number;
+  }>;
+  totalLiquidity: number;
+  totalVolume: number;
+}
+
+export interface GameBoardResponse {
+  fetchedAt: number;
+  modelReady: boolean;
+  modelVersionTag: string;
+  patchName: string;
+  learnedBeta: number;
+  mapSideStats: MapSideStats | null;
+  liveGames: GameBoardLiveItem[];
+  upcomingGames: GameBoardUpcomingItem[];
+  heroes: GameBoardHeroMeta[];
+}
+
+export interface GameEvaluationRequest {
+  radiantTeamId?: number | null;
+  direTeamId?: number | null;
+  radiantName: string;
+  direName: string;
+  radiantHeroes: number[];
+  direHeroes: number[];
+  radiantPlayers?: Array<{ accountId: number | null; name: string; heroId: number }>;
+  direPlayers?: Array<{ accountId: number | null; name: string; heroId: number }>;
+  marketType?: 'map' | 'series';
+  marketMidRad?: number;
+  marketMidDire?: number;
+  radTokenId?: string | null;
+  direTokenId?: string | null;
+  radBestBid?: number | null;
+  radBestAsk?: number | null;
+  direBestBid?: number | null;
+  direBestAsk?: number | null;
+  bankrollUsd?: number;
+}
+
+export interface GameEvaluationResponse {
+  evaluatedAt: number;
+  modelVersionTag: string;
+  patchName: string;
+  appliedDraftBeta: number;
+  hasFullDraft: boolean;
+  radiantTeamId: number | null;
+  direTeamId: number | null;
+  radiantName: string;
+  direName: string;
+  rawModelRadProb: number;
+  rawModelDireProb: number;
+  anchoredRadProb: number;
+  anchoredDireProb: number;
+  logisticProb: number;
+  gbdtProb: number;
+  neuralProb: number;
+  ensembleStd: number;
+  ratingUncertainty: number;
+  draftResidualLogit: number;
+  confidence: 'Low' | 'Moderate' | 'High';
+  radiantBook: ForwardOrderbookSideSnapshot;
+  direBook: ForwardOrderbookSideSnapshot;
+  marketMidRad: number;
+  marketMidDire: number;
+  recommendation: 'Buy Radiant' | 'Buy Dire' | 'No Edge (Pass)';
+  passReason: string | null;
+  bestEvPct: number;
+  radiantEvPct: number;
+  direEvPct: number;
+  radiantEdgePct: number;
+  direEdgePct: number;
+  radiantKellyPct: number;
+  direKellyPct: number;
+  recommendedStakeUsd: number;
+  attributions: PredictionAttribution[];
+  radiantSynergyPairs: SynergyPairDetail[];
+  direSynergyPairs: SynergyPairDetail[];
+  topCounters: CounterPairDetail[];
+  playerEvaluations: PlayerSlotEvaluation[];
+  teamSummary: {
+    radiantElo: number;
+    direElo: number;
+    radiantRd: number;
+    direRd: number;
+    radiantSeasonWinRate: number;
+    direSeasonWinRate: number;
+    radiantSideSplit: TeamSideSplit;
+    direSideSplit: TeamSideSplit;
+    mapSideStats: MapSideStats;
+    h2hMatches: number;
+    h2hRadiantWins: number;
+    h2hDireWins: number;
+  };
+}
+
 

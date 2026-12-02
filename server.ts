@@ -2570,6 +2570,121 @@ async function startServer() {
     }
   });
 
+  app.get('/api/games/board', async (req: Request, res: Response) => {
+    try {
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const board = await forwardWorker.getGameBoard(forceRefresh);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(board);
+    } catch (err) {
+      console.error('Game board error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Unable to load live and upcoming games board.' });
+    }
+  });
+
+  app.post('/api/games/evaluate', async (req: Request, res: Response) => {
+    try {
+      const raw = req.body;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return res.status(400).json({ error: 'Invalid evaluation payload.' });
+      }
+      const body = raw as Record<string, unknown>;
+      const radiantName =
+        typeof body.radiantName === 'string' ? body.radiantName.trim().slice(0, 80) : '';
+      const direName =
+        typeof body.direName === 'string' ? body.direName.trim().slice(0, 80) : '';
+      if (!radiantName || !direName) {
+        return res.status(400).json({ error: 'Both radiantName and direName are required.' });
+      }
+
+      const sanitizeHeroArray = (val: unknown): number[] => {
+        if (!Array.isArray(val)) return [];
+        const out: number[] = [];
+        for (const item of val.slice(0, 5)) {
+          const n = Number(item);
+          if (Number.isInteger(n) && n >= 0 && n <= 1000) out.push(n);
+        }
+        return out;
+      };
+
+      const sanitizePlayers = (
+        val: unknown
+      ): Array<{ accountId: number | null; name: string; heroId: number }> | undefined => {
+        if (!Array.isArray(val)) return undefined;
+        return val.slice(0, 5).map((p) => {
+          const obj = (p && typeof p === 'object' ? p : {}) as Record<string, unknown>;
+          const acc = Number(obj.accountId);
+          const heroId = Number(obj.heroId);
+          return {
+            accountId: Number.isInteger(acc) && acc > 0 ? acc : null,
+            name: typeof obj.name === 'string' ? obj.name.trim().slice(0, 64) : 'Pro Player',
+            heroId: Number.isInteger(heroId) && heroId >= 0 && heroId <= 1000 ? heroId : 0,
+          };
+        });
+      };
+
+      const sanitizeTokenId = (val: unknown): string | null => {
+        if (typeof val !== 'string') return null;
+        const trimmed = val.trim();
+        return /^[A-Za-z0-9_-]{8,128}$/.test(trimmed) ? trimmed : null;
+      };
+
+      const sanitizePrice = (val: unknown): number | undefined => {
+        if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+        if (val <= 0 || val >= 1) return undefined;
+        return val;
+      };
+
+      const sanitizeNullablePrice = (val: unknown): number | null => {
+        if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+        if (val <= 0 || val >= 1) return null;
+        return val;
+      };
+
+      const radiantTeamId =
+        typeof body.radiantTeamId === 'number' && Number.isInteger(body.radiantTeamId) && body.radiantTeamId > 0
+          ? body.radiantTeamId
+          : null;
+      const direTeamId =
+        typeof body.direTeamId === 'number' && Number.isInteger(body.direTeamId) && body.direTeamId > 0
+          ? body.direTeamId
+          : null;
+
+      const bankrollRaw = typeof body.bankrollUsd === 'number' && Number.isFinite(body.bankrollUsd)
+        ? Math.max(10, Math.min(1_000_000, body.bankrollUsd))
+        : undefined;
+
+      const evaluation = await forwardWorker.evaluateGameDetail({
+        radiantTeamId,
+        direTeamId,
+        radiantName,
+        direName,
+        radiantHeroes: sanitizeHeroArray(body.radiantHeroes),
+        direHeroes: sanitizeHeroArray(body.direHeroes),
+        radiantPlayers: sanitizePlayers(body.radiantPlayers),
+        direPlayers: sanitizePlayers(body.direPlayers),
+        marketType: body.marketType === 'series' ? 'series' : 'map',
+        marketMidRad: sanitizePrice(body.marketMidRad),
+        marketMidDire: sanitizePrice(body.marketMidDire),
+        radTokenId: sanitizeTokenId(body.radTokenId),
+        direTokenId: sanitizeTokenId(body.direTokenId),
+        radBestBid: sanitizeNullablePrice(body.radBestBid),
+        radBestAsk: sanitizeNullablePrice(body.radBestAsk),
+        direBestBid: sanitizeNullablePrice(body.direBestBid),
+        direBestAsk: sanitizeNullablePrice(body.direBestAsk),
+        bankrollUsd: bankrollRaw,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(evaluation);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to evaluate match.';
+      const status = msg.includes('warming up') ? 503 : 500;
+      console.error('Game evaluation error:', msg);
+      res.status(status).json({ error: msg });
+    }
+  });
+
   if (IS_PROD) {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
