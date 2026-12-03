@@ -15,6 +15,7 @@ import { DEFAULT_HYPERPARAMS, DotaMatchNeuralNet } from './ml/neuralNet';
 import { fetchBootstrapData, fetchTrainingDataset } from './services/openDotaClient';
 import type {
   EpochMetrics,
+  ForwardLedgerEntry,
   ForwardLedgerResponse,
   GameBoardResponse,
   HeroStat,
@@ -39,7 +40,7 @@ const NeuralNetworkView = lazy(() =>
 
 type WorkspaceTab = 'games' | 'forward-ledger' | 'backtest' | 'neural-net';
 
-export const APP_VERSION = 'v2.4.0';
+export const APP_VERSION = 'v2.5.0';
 
 const NAV_ITEMS: Array<{
   id: WorkspaceTab;
@@ -59,6 +60,7 @@ export default function App() {
   // Cached server snapshots so switching between Games & Forward Ledger is instantaneous
   const [cachedBoard, setCachedBoard] = useState<GameBoardResponse | null>(null);
   const [cachedLedger, setCachedLedger] = useState<ForwardLedgerResponse | null>(null);
+  const [inspectedLedgerEntry, setInspectedLedgerEntry] = useState<ForwardLedgerEntry | null>(null);
 
   // Lazy-loaded historical dataset (fetched ONLY when Backtest or Model Lab is opened)
   const [heroes, setHeroes] = useState<HeroStat[]>([]);
@@ -433,6 +435,8 @@ export default function App() {
             <GameHubView
               initialBoard={cachedBoard}
               onBoardUpdated={setCachedBoard}
+              inspectedLedgerEntry={inspectedLedgerEntry}
+              onClearInspectedLedgerEntry={() => setInspectedLedgerEntry(null)}
             />
           )}
 
@@ -440,6 +444,10 @@ export default function App() {
             <ForwardLedgerView
               initialLedger={cachedLedger}
               onLedgerUpdated={setCachedLedger}
+              onInspectEntry={(entry) => {
+                setInspectedLedgerEntry(entry);
+                setActiveTab('games');
+              }}
             />
           )}
 

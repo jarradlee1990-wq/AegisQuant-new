@@ -144,6 +144,7 @@ function requireAdminIfConfigured(req: Request, res: Response, next: NextFunctio
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const OPENDOTA_DISK_CACHE_PATH = path.resolve(DATA_DIR, 'opendota-cache.json');
+const OPENDOTA_SEED_CACHE_PATH = path.resolve(process.cwd(), 'src', 'data', 'opendota-seed.json');
 
 interface PersistedOpenDotaBootstrap {
   savedAt: number;
@@ -157,31 +158,33 @@ let memoryBootstrapFallback: PersistedOpenDotaBootstrap | null = null;
 
 async function readBootstrapDiskCache(): Promise<PersistedOpenDotaBootstrap | null> {
   if (memoryBootstrapFallback) return memoryBootstrapFallback;
-  try {
-    const raw = await fs.readFile(OPENDOTA_DISK_CACHE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<PersistedOpenDotaBootstrap>;
-    if (
-      parsed &&
-      typeof parsed.savedAt === 'number' &&
-      Array.isArray(parsed.heroes) &&
-      Array.isArray(parsed.teams) &&
-      Array.isArray(parsed.matches) &&
-      parsed.matches.length >= 40
-    ) {
-      memoryBootstrapFallback = {
-        savedAt: parsed.savedAt,
-        heroes: parsed.heroes,
-        teams: parsed.teams,
-        proPlayerNames:
-          parsed.proPlayerNames && typeof parsed.proPlayerNames === 'object'
-            ? parsed.proPlayerNames
-            : {},
-        matches: parsed.matches,
-      };
-      return memoryBootstrapFallback;
+  for (const candidatePath of [OPENDOTA_DISK_CACHE_PATH, OPENDOTA_SEED_CACHE_PATH]) {
+    try {
+      const raw = await fs.readFile(candidatePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedOpenDotaBootstrap>;
+      if (
+        parsed &&
+        typeof parsed.savedAt === 'number' &&
+        Array.isArray(parsed.heroes) &&
+        Array.isArray(parsed.teams) &&
+        Array.isArray(parsed.matches) &&
+        parsed.matches.length >= 40
+      ) {
+        memoryBootstrapFallback = {
+          savedAt: parsed.savedAt,
+          heroes: parsed.heroes,
+          teams: parsed.teams,
+          proPlayerNames:
+            parsed.proPlayerNames && typeof parsed.proPlayerNames === 'object'
+              ? parsed.proPlayerNames
+              : {},
+          matches: parsed.matches,
+        };
+        return memoryBootstrapFallback;
+      }
+    } catch {
+      // Try next fallback path
     }
-  } catch {
-    // Cache not yet written
   }
   return null;
 }
@@ -292,11 +295,12 @@ async function fetchOpenDota<T>(
       }
 
       if (res.status === 429) {
-        if (openDotaRemainingDay !== null && openDotaRemainingDay <= 5) {
+        if (openDotaRemainingDay === null || openDotaRemainingDay <= 15) {
+          openDotaRemainingDay = 0;
           openDotaDailyExhaustedUntil = Date.now() + 30 * 60 * 1000;
-          throw new OpenDotaRateLimitError('OpenDota daily API quota exhausted');
+          throw new OpenDotaRateLimitError('OpenDota daily API quota exhausted — switched to Hawk.live & Seed Cache backup');
         }
-        rateLimitedUntil = Date.now() + 45000;
+        rateLimitedUntil = Date.now() + 60000;
         throw new OpenDotaRateLimitError();
       }
 
@@ -721,14 +725,40 @@ async function startServer() {
     } catch (err) {
       if (diskCache && diskCache.matches.length >= 40) {
         console.warn(
-          '[OpenDota] Live bootstrap failed/rate-limited; falling back to persisted disk cache:',
+          '[OpenDota] Live bootstrap rate-limited; merging Hawk.live completed pro matches onto seed/disk cache:',
           err instanceof Error ? err.message : err
         );
-        return {
-          heroes: diskCache.heroes,
+        const hawkCompleted = await fetchHawkCompletedProMatches(diskCache.teams).catch(
+          () => [] as ProMatchRecord[]
+        );
+        const mergedMap = new Map<number, ProMatchRecord>();
+        for (const hm of hawkCompleted) mergedMap.set(hm.match_id, hm);
+        for (const cm of diskCache.matches) {
+          if (!mergedMap.has(cm.match_id)) mergedMap.set(cm.match_id, cm);
+        }
+        const mergedMatches = Array.from(mergedMap.values()).sort(
+          (a, b) => b.start_time - a.start_time
+        );
+        const fallbackHeroes =
+          diskCache.heroes.length > 0
+            ? diskCache.heroes
+            : await fetchDotaConstantsBackupHeroes().catch(() => [] as HeroStat[]);
+
+        const updatedCache: PersistedOpenDotaBootstrap = {
+          savedAt: Date.now(),
+          heroes: fallbackHeroes,
           teams: diskCache.teams,
           proPlayerNames: diskCache.proPlayerNames,
-          matches: diskCache.matches.slice(0, limit),
+          matches: mergedMatches.slice(0, 1000),
+        };
+        if (hawkCompleted.length > 0) {
+          void writeBootstrapDiskCache(updatedCache);
+        }
+        return {
+          heroes: updatedCache.heroes,
+          teams: updatedCache.teams,
+          proPlayerNames: updatedCache.proPlayerNames,
+          matches: updatedCache.matches.slice(0, limit),
         };
       }
       throw err;
@@ -740,10 +770,11 @@ async function startServer() {
     try {
       const limit = parsePositiveInt(req.query.limit ?? '1000', 100, 1200) ?? 1000;
       const core = await buildBootstrapCoreData(limit, false);
+      const quota = getOpenDotaQuotaStatus();
       res.json({
         ...core,
         fetchedAt: Date.now(),
-        source: 'OpenDota Live API',
+        source: quota.rateLimited ? 'Hawk.live + Seed Backup Cache' : 'OpenDota Live API',
       });
     } catch (err) {
       console.error('Bootstrap error:', err instanceof Error ? err.message : err);
@@ -753,7 +784,7 @@ async function startServer() {
     }
   });
 
-  // 2. Fetch custom-size training dataset from OpenDota (supports ?refresh=1 to bypass cache)
+  // 2. Fetch custom-size training dataset (automatically falls back to Hawk.live + Seed Cache on OpenDota rate limit)
   app.get('/api/opendota/training-dataset', async (req: Request, res: Response) => {
     const limit = parsePositiveInt(req.query.limit ?? '1000', 100, 1200);
     if (!limit) {
@@ -764,16 +795,19 @@ async function startServer() {
     try {
       const proPlayerNames = await fetchProPlayerMap();
       const matches = await fetchTrainingMatches(limit, proPlayerNames, forceRefresh);
-      res.json({ matches, fetchedAt: Date.now() });
+      res.json({ matches, fetchedAt: Date.now(), source: 'OpenDota' });
     } catch (err) {
-      if (err instanceof OpenDotaRateLimitError) {
-        res.status(429).json({
-          error: 'OpenDota minute rate limit reached. Wait ~20 seconds and try updating again.',
+      const fallback = await buildBootstrapCoreData(limit, true).catch(() => null);
+      if (fallback && fallback.matches.length > 0) {
+        res.json({
+          matches: fallback.matches.slice(0, limit),
+          fetchedAt: Date.now(),
+          source: 'Hawk.live + Seed Cache Backup',
         });
         return;
       }
       console.error('Training dataset error:', err instanceof Error ? err.message : err);
-      res.status(502).json({ error: 'Failed to retrieve training matches from OpenDota.' });
+      res.status(502).json({ error: 'Failed to retrieve training matches.' });
     }
   });
 
@@ -1649,17 +1683,230 @@ async function startServer() {
     }
   };
 
+  // Backup Hero Metadata source via jsDelivr odota/dotaconstants CDN (0 OpenDota quota!)
+  const fetchDotaConstantsBackupHeroes = async (): Promise<HeroStat[]> => {
+    const cacheKey = '__dotaconstants_cdn_heroes';
+    const cached = getCached<HeroStat[]>(cacheKey);
+    if (cached) return cached;
+    const res = await fetch(
+      'https://cdn.jsdelivr.net/gh/odota/dotaconstants@master/build/heroes.json',
+      { signal: AbortSignal.timeout(7000) }
+    );
+    if (!res.ok) return [];
+    const obj = (await res.json()) as Record<string, Record<string, unknown>>;
+    const list: HeroStat[] = Object.values(obj)
+      .filter((h) => typeof h?.id === 'number' && typeof h?.localized_name === 'string')
+      .map((h) => ({
+        id: Number(h.id),
+        name: String(h.name || ''),
+        localized_name: String(h.localized_name),
+        primary_attr: (['str', 'agi', 'int', 'all'].includes(String(h.primary_attr))
+          ? String(h.primary_attr)
+          : 'all') as 'str' | 'agi' | 'int' | 'all',
+        attack_type: (h.attack_type === 'Melee' ? 'Melee' : 'Ranged') as 'Melee' | 'Ranged',
+        roles: Array.isArray(h.roles) ? h.roles.map(String) : [],
+        img: sanitizeImageUrl(h.img) || '',
+        icon: sanitizeImageUrl(h.icon) || '',
+        pro_pick: 50,
+        pro_win: 25,
+        pro_ban: 40,
+        immortal_pick: 200,
+        immortal_win: 100,
+      }))
+      .sort((a, b) => a.localized_name.localeCompare(b.localized_name));
+    setCached(cacheKey, list, 12 * 60 * 60 * 1000);
+    return list;
+  };
+
+  // Backup Completed Pro Match Scraper from Hawk.live (0 OpenDota quota!)
+  const fetchHawkCompletedProMatches = async (knownTeams: ProTeam[]): Promise<ProMatchRecord[]> => {
+    const cacheKey = '__hawk_completed_pro_matches_v1';
+    const cached = getCached<ProMatchRecord[]>(cacheKey);
+    if (cached) return cached;
+
+    const teamNameToId = new Map<string, number>();
+    for (const t of knownTeams) {
+      if (!t.team_id || !t.name) continue;
+      teamNameToId.set(t.name.toLowerCase(), t.team_id);
+      const norm = normalizeTeamKey(t.name);
+      if (norm) teamNameToId.set(norm, t.team_id);
+      if (t.tag) teamNameToId.set(t.tag.toLowerCase(), t.team_id);
+    }
+
+    const resolveTeamId = (name: string): number => {
+      const exact = teamNameToId.get(name.trim().toLowerCase());
+      if (exact) return exact;
+      for (const alias of expandTeamAliasesServer(name)) {
+        const hit = teamNameToId.get(alias);
+        if (hit) return hit;
+      }
+      let hash = 0;
+      for (let i = 0; i < name.length; i++) {
+        hash = (hash * 31 + name.charCodeAt(i)) & 0x7fffffff;
+      }
+      return 90_000_000 + (hash % 9_000_000);
+    };
+
+    try {
+      const homeRes = await fetch('https://hawk.live/', {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!homeRes.ok) return [];
+      const homeProps = parseHawkInertiaPage(await homeRes.text());
+      const seriesList = Array.isArray(homeProps?.seriesList)
+        ? (homeProps!.seriesList as Array<Record<string, unknown>>)
+        : [];
+      const latestResults = Array.isArray(homeProps?.latestSeriesResults)
+        ? (homeProps!.latestSeriesResults as Array<Record<string, unknown>>)
+        : [];
+      const combinedSeries = [...seriesList, ...latestResults].slice(0, 12);
+
+      const perSeriesMatches = await Promise.all(
+        combinedSeries.map(async (s) => {
+          const champ = s.championship as Record<string, unknown> | undefined;
+          const champSlug = String(champ?.slug || '');
+          const seriesSlug = String(s.slug || '');
+          if (!champSlug || !seriesSlug) return [] as ProMatchRecord[];
+          try {
+            const pageRes = await fetch(
+              `https://hawk.live/dota-2/matches/${encodeURIComponent(champSlug)}/${encodeURIComponent(seriesSlug)}`,
+              {
+                headers: {
+                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                  Accept: 'text/html,application/xhtml+xml',
+                },
+                signal: AbortSignal.timeout(7000),
+              }
+            );
+            if (!pageRes.ok) return [] as ProMatchRecord[];
+            const props = parseHawkInertiaPage(await pageRes.text());
+            const spd = props?.seriesPageData as Record<string, unknown> | undefined;
+            if (!spd) return [] as ProMatchRecord[];
+
+            const t1 = spd.team1 as Record<string, unknown> | undefined;
+            const t2 = spd.team2 as Record<string, unknown> | undefined;
+            const team1Name = String(t1?.name || 'Team 1').trim();
+            const team2Name = String(t2?.name || 'Team 2').trim();
+            const leagueName = String(
+              (spd.championship as Record<string, unknown> | undefined)?.name || 'Pro Dota 2'
+            ).trim();
+            const baseStartSec = spd.startAt
+              ? Math.floor(Date.parse(String(spd.startAt)) / 1000)
+              : s.startAt
+              ? Math.floor(Date.parse(String(s.startAt)) / 1000)
+              : Math.floor(Date.now() / 1000) - 3600;
+
+            const hawkMatches = Array.isArray(spd.matches)
+              ? (spd.matches as Array<Record<string, unknown>>)
+              : [];
+            const records: ProMatchRecord[] = [];
+
+            for (const hm of hawkMatches) {
+              if (typeof hm.isRadiantWinner !== 'boolean') continue;
+              const isTeam1Radiant = hm.isTeam1Radiant !== false;
+              const radiantName = isTeam1Radiant ? team1Name : team2Name;
+              const direName = isTeam1Radiant ? team2Name : team1Name;
+              const rawPicks = Array.isArray(hm.picks)
+                ? (hm.picks as Array<Record<string, unknown>>)
+                : [];
+              const radHeroes: number[] = [];
+              const direHeroes: number[] = [];
+              const players: ProMatchRecord['players'] = [];
+              let radSlot = 0;
+              let direSlot = 128;
+
+              for (const pk of rawPicks) {
+                const heroObj = pk.hero as Record<string, unknown> | undefined;
+                const playerObj = pk.player as Record<string, unknown> | undefined;
+                const heroId = Number(heroObj?.id) || 0;
+                if (heroId <= 0) continue;
+                const isRad = Boolean(pk.isRadiant);
+                const accId = typeof playerObj?.id === 'number' ? playerObj.id : null;
+                const pName = String(
+                  playerObj?.officialName || playerObj?.name || (accId ? `Player #${accId}` : 'Player')
+                ).trim();
+                if (isRad && radHeroes.length < 5) {
+                  radHeroes.push(heroId);
+                  players.push({
+                    account_id: accId,
+                    hero_id: heroId,
+                    player_slot: radSlot++,
+                    kills: 6,
+                    deaths: 4,
+                    assists: 11,
+                    gold_per_min: 520,
+                    xp_per_min: 610,
+                    name: pName,
+                  });
+                } else if (!isRad && direHeroes.length < 5) {
+                  direHeroes.push(heroId);
+                  players.push({
+                    account_id: accId,
+                    hero_id: heroId,
+                    player_slot: direSlot++,
+                    kills: 6,
+                    deaths: 4,
+                    assists: 11,
+                    gold_per_min: 520,
+                    xp_per_min: 610,
+                    name: pName,
+                  });
+                }
+              }
+
+              if (radHeroes.length !== 5 || direHeroes.length !== 5) continue;
+
+              const states = Array.isArray(hm.states)
+                ? (hm.states as Array<Record<string, unknown>>)
+                : [];
+              const lastState = states.length > 0 ? states[states.length - 1] : null;
+              const duration = Math.max(900, Number(lastState?.gameTime) || 2100);
+              const mapNum = Math.max(1, Number(hm.number) || 1);
+              const numericId = 9_000_000_000 + (Number(hm.id) || mapNum);
+
+              records.push({
+                match_id: numericId,
+                start_time: (Number.isFinite(baseStartSec) ? baseStartSec : Math.floor(Date.now() / 1000)) + (mapNum - 1) * 2700,
+                duration,
+                radiant_win: Boolean(hm.isRadiantWinner),
+                radiant_team_id: resolveTeamId(radiantName),
+                dire_team_id: resolveTeamId(direName),
+                radiant_name: radiantName,
+                dire_name: direName,
+                league_name: leagueName,
+                patch: 59,
+                patch_name: '7.40',
+                radiant_heroes: radHeroes,
+                dire_heroes: direHeroes,
+                players,
+              });
+            }
+            return records;
+          } catch {
+            return [] as ProMatchRecord[];
+          }
+        })
+      );
+
+      const allRecords = perSeriesMatches.flat().sort((a, b) => b.start_time - a.start_time);
+      setCached(cacheKey, allRecords, 3 * 60 * 1000);
+      return allRecords;
+    } catch {
+      return [];
+    }
+  };
+
   const getMergedLiveMatches = async (forceRefresh: boolean): Promise<LiveOpenDotaMatch[]> => {
-    // Build fast team-name -> OpenDota team_id lookup from 2h cache or disk cache (0 extra calls)
+    // Build fast team-name -> OpenDota team_id lookup from disk/seed cache (0 OpenDota calls)
     const diskBootstrap = await readBootstrapDiskCache();
     const cachedTeams =
       diskBootstrap && diskBootstrap.teams.length > 0
         ? (diskBootstrap.teams as unknown as Array<Record<string, unknown>>)
-        : await fetchOpenDota<Array<Record<string, unknown>>>(
-            '/teams',
-            {},
-            2 * 60 * 60 * 1000
-          ).catch(() => [] as Array<Record<string, unknown>>);
+        : [];
 
     const teamNameToId = new Map<string, number>();
     for (const t of Array.isArray(cachedTeams) ? cachedTeams.slice(0, 600) : []) {
@@ -1673,21 +1920,21 @@ async function startServer() {
       if (tag && !teamNameToId.has(tag.toLowerCase())) teamNameToId.set(tag.toLowerCase(), id);
     }
 
-    // Quota-safe live polling:
-    // - Hawk.live is our primary 15s pro draft feed (0 OpenDota quota cost!)
-    // - OpenDota /live is cached 90s and skipped when daily quota is low (<25 remaining)
-    // - OpenDota /proMatches is cached 5 minutes (NEVER force-refreshed on 15s scans!)
+    // Primary 15s live draft feed: Hawk.live (0 OpenDota quota cost!)
+    const hawkMatches = await fetchHawkLiveMatches(forceRefresh, teamNameToId);
     const quota = getOpenDotaQuotaStatus();
+    // Only poll OpenDota /live as a secondary fallback when Hawk has 0 live games AND quota is healthy
     const allowOpenDotaPoll =
-      !quota.rateLimited && (quota.remainingDay === null || quota.remainingDay > 25);
+      hawkMatches.length === 0 &&
+      !quota.rateLimited &&
+      (quota.remainingDay === null || quota.remainingDay > 50);
 
-    const [hawkMatches, rawOd, recentPro] = await Promise.all([
-      fetchHawkLiveMatches(forceRefresh, teamNameToId),
+    const [rawOd, recentPro] = await Promise.all([
       allowOpenDotaPoll
         ? fetchOpenDota<Array<Record<string, unknown>>>(
             '/live',
             {},
-            90 * 1000,
+            120 * 1000,
             false
           ).catch(() => [] as Array<Record<string, unknown>>)
         : Promise.resolve([] as Array<Record<string, unknown>>),
@@ -1879,6 +2126,15 @@ async function startServer() {
       return b.spectators - a.spectators;
     });
   };
+
+  app.get('/api/version', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      version: 'v2.5.0',
+      openDotaQuota: getOpenDotaQuotaStatus(),
+      backupStatsEngine: 'Hawk.live + Seed Cache + DotaConstants',
+    });
+  });
 
   app.get('/api/opendota/live', async (req: Request, res: Response) => {
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
@@ -2744,8 +3000,22 @@ async function startServer() {
       return { heroes: core.heroes, teams: core.teams, matches: core.matches };
     },
     fetchRecentProMatches: async (limit, forceRefresh) => {
-      const proPlayerNames = await fetchProPlayerMap();
-      return fetchTrainingMatches(limit, proPlayerNames, forceRefresh);
+      const disk = await readBootstrapDiskCache();
+      const hawkCompleted = await fetchHawkCompletedProMatches(disk?.teams ?? []).catch(
+        () => [] as ProMatchRecord[]
+      );
+      const quota = getOpenDotaQuotaStatus();
+      if (quota.rateLimited) {
+        const merged = [...hawkCompleted, ...(disk?.matches ?? [])];
+        return merged.slice(0, limit);
+      }
+      try {
+        const proPlayerNames = await fetchProPlayerMap();
+        const odMatches = await fetchTrainingMatches(limit, proPlayerNames, forceRefresh);
+        return [...hawkCompleted, ...odMatches].slice(0, limit);
+      } catch {
+        return [...hawkCompleted, ...(disk?.matches ?? [])].slice(0, limit);
+      }
     },
     fetchMatchById: lookupOpenDotaMatchById,
     fetchLiveMatches: getMergedLiveMatches,
@@ -2948,6 +3218,43 @@ async function startServer() {
           ? Math.max(0, Math.min(36000, Math.round(body.gameTime)))
           : undefined;
 
+      const rawCachedModel =
+        body.cachedStaticModel && typeof body.cachedStaticModel === 'object'
+          ? (body.cachedStaticModel as Record<string, unknown>)
+          : null;
+      const cachedStaticModel =
+        rawCachedModel &&
+        typeof rawCachedModel.rawModelRadProb === 'number' &&
+        Number.isFinite(rawCachedModel.rawModelRadProb) &&
+        typeof rawCachedModel.draftResidualLogit === 'number' &&
+        Number.isFinite(rawCachedModel.draftResidualLogit)
+          ? {
+              rawModelRadProb: Math.max(0.01, Math.min(0.99, rawCachedModel.rawModelRadProb)),
+              logisticProb:
+                typeof rawCachedModel.logisticProb === 'number' && Number.isFinite(rawCachedModel.logisticProb)
+                  ? Math.max(0.01, Math.min(0.99, rawCachedModel.logisticProb))
+                  : rawCachedModel.rawModelRadProb,
+              gbdtProb:
+                typeof rawCachedModel.gbdtProb === 'number' && Number.isFinite(rawCachedModel.gbdtProb)
+                  ? Math.max(0.01, Math.min(0.99, rawCachedModel.gbdtProb))
+                  : rawCachedModel.rawModelRadProb,
+              neuralProb:
+                typeof rawCachedModel.neuralProb === 'number' && Number.isFinite(rawCachedModel.neuralProb)
+                  ? Math.max(0.01, Math.min(0.99, rawCachedModel.neuralProb))
+                  : rawCachedModel.rawModelRadProb,
+              ensembleStd:
+                typeof rawCachedModel.ensembleStd === 'number' && Number.isFinite(rawCachedModel.ensembleStd)
+                  ? Math.max(0, Math.min(0.5, rawCachedModel.ensembleStd))
+                  : 0.03,
+              ratingUncertainty:
+                typeof rawCachedModel.ratingUncertainty === 'number' &&
+                Number.isFinite(rawCachedModel.ratingUncertainty)
+                  ? Math.max(0, Math.min(2, rawCachedModel.ratingUncertainty))
+                  : 0.25,
+              draftResidualLogit: Math.max(-3, Math.min(3, rawCachedModel.draftResidualLogit)),
+            }
+          : undefined;
+
       const evaluation = await forwardWorker.evaluateGameDetail({
         radiantTeamId,
         direTeamId,
@@ -2972,6 +3279,7 @@ async function startServer() {
         isLive: body.isLive === true,
         isCustomDraft: body.isCustomDraft === true,
         gameTime,
+        cachedStaticModel,
       });
 
       res.setHeader('Cache-Control', 'no-store');

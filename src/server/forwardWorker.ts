@@ -348,6 +348,13 @@ export class ForwardLedgerWorker {
   private settlePromise: Promise<{ settledNow: number; voidedNow: number }> | null = null;
   private trainInFlight = false;
   private loadedFromDisk = false;
+  private staticDraftCache = new Map<
+    string,
+    {
+      liveFeat: ReturnType<typeof buildLiveMatchFeatures>;
+      explained: ReturnType<DotaMatchNeuralNet['explainPrediction']>;
+    }
+  >();
 
   constructor(deps: ForwardWorkerDeps) {
     this.deps = deps;
@@ -1708,6 +1715,7 @@ export class ForwardLedgerWorker {
       img: h.img,
     }));
 
+    const quota = this.deps.getOpenDotaQuotaStatus();
     return {
       fetchedAt: Date.now(),
       modelReady: this.modelState.ready,
@@ -1718,6 +1726,7 @@ export class ForwardLedgerWorker {
       liveGames,
       upcomingGames,
       heroes,
+      dataSource: quota.rateLimited ? 'Hawk.live + Seed Backup Cache' : 'Hawk.live + OpenDota',
     };
   }
 
@@ -1772,22 +1781,43 @@ export class ForwardLedgerWorker {
       };
     });
 
-    const liveFeat = buildLiveMatchFeatures(
-      {
-        radiantTeamId: resolvedRadTeamId,
-        direTeamId: resolvedDireTeamId,
-        radiantProfile: null,
-        direProfile: null,
-        headToHead: null,
-        radiantSlots: radSlots,
-        direSlots: direSlots,
-        livePlayerPerf: {},
-        liveHeroMatchups: {},
-      },
-      this.kb
-    );
+    const draftCacheKey = [
+      this.modelState.modelVersionTag,
+      resolvedRadTeamId ?? radiantName,
+      resolvedDireTeamId ?? direName,
+      radSlots.map((s) => `${s.accountId ?? 0}_${s.heroId ?? 0}`).join(','),
+      direSlots.map((s) => `${s.accountId ?? 0}_${s.heroId ?? 0}`).join(','),
+    ].join('|');
 
-    const explained = this.neuralNet.explainPrediction(liveFeat.featureVector, liveFeat.featureMap);
+    let cachedStatic = this.staticDraftCache.get(draftCacheKey);
+    if (!cachedStatic) {
+      const builtFeat = buildLiveMatchFeatures(
+        {
+          radiantTeamId: resolvedRadTeamId,
+          direTeamId: resolvedDireTeamId,
+          radiantProfile: null,
+          direProfile: null,
+          headToHead: null,
+          radiantSlots: radSlots,
+          direSlots: direSlots,
+          livePlayerPerf: {},
+          liveHeroMatchups: {},
+        },
+        this.kb
+      );
+      const builtExplained = this.neuralNet.explainPrediction(
+        builtFeat.featureVector,
+        builtFeat.featureMap
+      );
+      cachedStatic = { liveFeat: builtFeat, explained: builtExplained };
+      if (this.staticDraftCache.size >= 150) {
+        const oldestKey = this.staticDraftCache.keys().next().value;
+        if (oldestKey) this.staticDraftCache.delete(oldestKey);
+      }
+      this.staticDraftCache.set(draftCacheKey, cachedStatic);
+    }
+
+    const { liveFeat, explained } = cachedStatic;
     const detail = explained.detail;
 
     const marketMidRad = clampNumber(

@@ -648,6 +648,7 @@ export interface ForwardWorkerRuntime {
   ledgerFilePath: string;
   openDotaRemainingDay?: number | null;
   openDotaRateLimited?: boolean;
+  dataSource?: string;
   adminProtected?: boolean;
 }
 
@@ -718,7 +719,7 @@ export interface GameBoardHeroMeta {
 export interface GameBoardLiveItem {
   id: string;
   matchId: string;
-  source: 'Hawk.live' | 'OpenDota';
+  source: 'Hawk.live' | 'OpenDota' | 'Forward Ledger';
   leagueName: string;
   mapNumber: number | null;
   seriesScore: string | null;
@@ -800,6 +801,7 @@ export interface GameBoardResponse {
   liveGames: GameBoardLiveItem[];
   upcomingGames: GameBoardUpcomingItem[];
   heroes: GameBoardHeroMeta[];
+  dataSource?: string;
 }
 
 export interface GameEvaluationRequest {
@@ -826,6 +828,15 @@ export interface GameEvaluationRequest {
   isLive?: boolean;
   isCustomDraft?: boolean;
   gameTime?: number;
+  cachedStaticModel?: {
+    rawModelRadProb: number;
+    logisticProb: number;
+    gbdtProb: number;
+    neuralProb: number;
+    ensembleStd: number;
+    ratingUncertainty: number;
+    draftResidualLogit: number;
+  };
 }
 
 export interface GameEvaluationResponse {

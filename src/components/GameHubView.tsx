@@ -1,5 +1,6 @@
 import {
   ArrowLeftRight,
+  Bookmark,
   Clock,
   RefreshCw,
   RotateCcw,
@@ -10,6 +11,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { evaluateGameDetail, fetchGameBoard } from '../services/openDotaClient';
 import type {
+  ForwardLedgerEntry,
   ForwardOrderbookSideSnapshot,
   GameBoardHeroMeta,
   GameBoardLiveItem,
@@ -23,13 +25,109 @@ import type {
 interface GameHubViewProps {
   initialBoard: GameBoardResponse | null;
   onBoardUpdated: (board: GameBoardResponse) => void;
+  inspectedLedgerEntry?: ForwardLedgerEntry | null;
+  onClearInspectedLedgerEntry?: () => void;
 }
 
 type SelectedItemRef =
   | { kind: 'live'; id: string }
+  | { kind: 'saved'; id: string }
   | { kind: 'upcoming'; id: string };
 
-type RailFilter = 'all' | 'live' | 'upcoming';
+type RailFilter = 'all' | 'live' | 'saved' | 'upcoming';
+
+interface SavedInspectedGame {
+  id: string;
+  savedAt: number;
+  origin: 'live-click' | 'forward-ledger';
+  liveSnapshot: GameBoardLiveItem;
+  ledgerEntry?: ForwardLedgerEntry;
+}
+
+const SAVED_GAMES_STORAGE_KEY = 'aegis_saved_inspected_games_v1';
+
+function loadSavedGamesFromStorage(): SavedInspectedGame[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(SAVED_GAMES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, 25);
+  } catch {
+    return [];
+  }
+}
+
+function saveGamesToStorage(items: SavedInspectedGame[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SAVED_GAMES_STORAGE_KEY, JSON.stringify(items.slice(0, 25)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function ledgerEntryToLiveItem(entry: ForwardLedgerEntry): GameBoardLiveItem {
+  const radBestBid = entry.radiantBook?.bestBid ?? null;
+  const radBestAsk =
+    entry.radiantBook?.bestAsk ??
+    (entry.recommendation === 'Buy Radiant' ? entry.fillPrice : null);
+  const direBestBid = entry.direBook?.bestBid ?? null;
+  const direBestAsk =
+    entry.direBook?.bestAsk ??
+    (entry.recommendation === 'Buy Dire' ? entry.fillPrice : null);
+
+  return {
+    id: `ledger_${entry.id}`,
+    matchId: entry.matchId,
+    source: 'Forward Ledger',
+    leagueName: entry.leagueName || entry.polymarketEventTitle,
+    mapNumber: entry.mapNumber,
+    seriesScore: entry.seriesScore,
+    bestOf: null,
+    gameTime: 0,
+    radiantTeamId: entry.radiantTeamId,
+    direTeamId: entry.direTeamId,
+    radiantName: entry.radiantName,
+    direName: entry.direName,
+    radiantScore: 0,
+    direScore: 0,
+    radiantLead: 0,
+    radiantHeroes: entry.radiantHeroes.slice(0, 5),
+    direHeroes: entry.direHeroes.slice(0, 5),
+    radiantPlayers: entry.radiantHeroes.slice(0, 5).map((heroId) => ({
+      accountId: null,
+      name: '',
+      heroId,
+    })),
+    direPlayers: entry.direHeroes.slice(0, 5).map((heroId) => ({
+      accountId: null,
+      name: '',
+      heroId,
+    })),
+    pickedCount: entry.radiantHeroes.length + entry.direHeroes.length,
+    polymarketEventTitle: entry.polymarketEventTitle,
+    polymarketMarketLabel: entry.polymarketMarketLabel,
+    polymarketMarketId: entry.polymarketMarketId,
+    marketType: 'map',
+    marketMidRad: entry.l2MidRad ?? entry.marketMidRad,
+    marketMidDire: entry.l2MidDire ?? entry.marketMidDire,
+    radTokenId: entry.radiantBook?.tokenId ?? null,
+    direTokenId: entry.direBook?.tokenId ?? null,
+    radBestBid,
+    radBestAsk,
+    direBestBid,
+    direBestAsk,
+    takerFeeRate: entry.takerFeeRate,
+    feeExponent: entry.feeExponent,
+    liquidity: entry.topBookDepthUsd ?? 0,
+    volume: 0,
+    quickModelRadProb: entry.anchoredRadProb,
+    quickRecommendation: entry.recommendation,
+    quickEvPct: entry.evPct,
+  };
+}
 
 function fmtPct(prob: number, digits = 1): string {
   return `${(prob * 100).toFixed(digits)}%`;
@@ -135,17 +233,33 @@ function HeroPortrait({
   );
 }
 
-export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) {
+export function GameHubView({
+  initialBoard,
+  onBoardUpdated,
+  inspectedLedgerEntry,
+  onClearInspectedLedgerEntry,
+}: GameHubViewProps) {
   const [board, setBoard] = useState<GameBoardResponse | null>(initialBoard);
   const [loadingBoard, setLoadingBoard] = useState(!initialBoard);
   const [refreshingBoard, setRefreshingBoard] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
+
+  const [savedGames, setSavedGames] = useState<SavedInspectedGame[]>(() =>
+    loadSavedGamesFromStorage()
+  );
+
+  // Cache evaluated static models by draft signature so switching or live-polling never re-pulls static stats
+  const evalCacheRef = useRef<Map<string, GameEvaluationResponse>>(new Map());
 
   const [railFilter, setRailFilter] = useState<RailFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRef, setSelectedRef] = useState<SelectedItemRef | null>(() => {
     if (initialBoard?.liveGames.length) {
       return { kind: 'live', id: initialBoard.liveGames[0].id };
+    }
+    const stored = loadSavedGamesFromStorage();
+    if (stored.length > 0) {
+      return { kind: 'saved', id: stored[0].id };
     }
     if (initialBoard?.upcomingGames.length) {
       return { kind: 'upcoming', id: initialBoard.upcomingGames[0].id };
@@ -177,6 +291,59 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
   const hasInitialBoardRef = useRef(Boolean(initialBoard));
   const evalSeqRef = useRef(0);
 
+  const upsertSavedGame = useCallback((item: SavedInspectedGame) => {
+    setSavedGames((prev) => {
+      const filtered = prev.filter(
+        (existing) =>
+          existing.id !== item.id &&
+          existing.liveSnapshot.matchId !== item.liveSnapshot.matchId
+      );
+      const next = [item, ...filtered].slice(0, 25);
+      saveGamesToStorage(next);
+      return next;
+    });
+  }, []);
+
+  const handleRemoveSavedGame = useCallback(
+    (id: string) => {
+      setSavedGames((prev) => {
+        const next = prev.filter((item) => item.id !== id);
+        saveGamesToStorage(next);
+        return next;
+      });
+      setSelectedRef((prev) => {
+        if (prev?.kind === 'saved' && prev.id === id) {
+          if (board?.liveGames.length) return { kind: 'live', id: board.liveGames[0].id };
+          if (board?.upcomingGames.length) return { kind: 'upcoming', id: board.upcomingGames[0].id };
+          return null;
+        }
+        return prev;
+      });
+    },
+    [board]
+  );
+
+  // Handle incoming Forward Ledger game click
+  useEffect(() => {
+    if (!inspectedLedgerEntry) return;
+    const liveSnap = ledgerEntryToLiveItem(inspectedLedgerEntry);
+    const savedId = `ledger_${inspectedLedgerEntry.id}`;
+    upsertSavedGame({
+      id: savedId,
+      savedAt: Date.now(),
+      origin: 'forward-ledger',
+      liveSnapshot: liveSnap,
+      ledgerEntry: inspectedLedgerEntry,
+    });
+    setSelectedRef({ kind: 'saved', id: savedId });
+    setSelectedMarketIdx(0);
+    setSwappedSides(false);
+    setCustomRadHeroes(null);
+    setCustomDireHeroes(null);
+    setEvalError(null);
+    onClearInspectedLedgerEntry?.();
+  }, [inspectedLedgerEntry, onClearInspectedLedgerEntry, upsertSavedGame]);
+
   const loadBoard = useCallback(
     async (forceRefresh = false, quiet = false) => {
       if (forceRefresh) {
@@ -189,17 +356,71 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
         const data = await fetchGameBoard(forceRefresh);
         setBoard(data);
         onBoardUpdated(data);
+
+        // Delta-update any saved live games with latest live clock, score, gold lead, and market prices
+        if (data.liveGames.length > 0) {
+          setSavedGames((prev) => {
+            let changed = false;
+            const next = prev.map((saved) => {
+              const liveMatch = data.liveGames.find(
+                (lg) =>
+                  lg.id === saved.id ||
+                  lg.matchId === saved.liveSnapshot.matchId ||
+                  (lg.polymarketMarketId &&
+                    lg.polymarketMarketId === saved.liveSnapshot.polymarketMarketId)
+              );
+              if (!liveMatch) return saved;
+              changed = true;
+              return {
+                ...saved,
+                liveSnapshot: {
+                  ...saved.liveSnapshot,
+                  gameTime: liveMatch.gameTime,
+                  radiantScore: liveMatch.radiantScore,
+                  direScore: liveMatch.direScore,
+                  radiantLead: liveMatch.radiantLead,
+                  marketMidRad: liveMatch.marketMidRad,
+                  marketMidDire: liveMatch.marketMidDire,
+                  radBestBid: liveMatch.radBestBid,
+                  radBestAsk: liveMatch.radBestAsk,
+                  direBestBid: liveMatch.direBestBid,
+                  direBestAsk: liveMatch.direBestAsk,
+                  radiantHeroes:
+                    liveMatch.radiantHeroes.length >= saved.liveSnapshot.radiantHeroes.length
+                      ? liveMatch.radiantHeroes
+                      : saved.liveSnapshot.radiantHeroes,
+                  direHeroes:
+                    liveMatch.direHeroes.length >= saved.liveSnapshot.direHeroes.length
+                      ? liveMatch.direHeroes
+                      : saved.liveSnapshot.direHeroes,
+                  pickedCount: Math.max(
+                    liveMatch.pickedCount,
+                    saved.liveSnapshot.pickedCount
+                  ),
+                },
+              };
+            });
+            if (changed) saveGamesToStorage(next);
+            return changed ? next : prev;
+          });
+        }
+
         setSelectedRef((prev) => {
           if (prev) {
-            const exists =
-              prev.kind === 'live'
-                ? data.liveGames.some((g) => g.id === prev.id)
-                : data.upcomingGames.some((g) => g.id === prev.id);
-            if (exists) return prev;
+            if (prev.kind === 'saved') return prev;
+            if (prev.kind === 'live') {
+              const stillLive = data.liveGames.some((g) => g.id === prev.id);
+              if (stillLive) return prev;
+              // Keep viewing the saved snapshot if the live game just finished
+              return { kind: 'saved', id: prev.id };
+            }
+            if (prev.kind === 'upcoming' && data.upcomingGames.some((g) => g.id === prev.id)) {
+              return prev;
+            }
           }
           if (data.liveGames.length > 0) return { kind: 'live', id: data.liveGames[0].id };
           if (data.upcomingGames.length > 0) return { kind: 'upcoming', id: data.upcomingGames[0].id };
-          return null;
+          return prev;
         });
       } catch (err) {
         setBoardError(err instanceof Error ? err.message : 'Unable to load games board.');
@@ -227,6 +448,32 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
     return () => window.clearInterval(timer);
   }, [loadBoard]);
 
+  // Auto-save the initial or currently selected live game so its static data is preserved
+  useEffect(() => {
+    if (selectedRef?.kind === 'live' && board) {
+      const liveItem = board.liveGames.find((g) => g.id === selectedRef.id);
+      if (liveItem) {
+        setSavedGames((prev) => {
+          const exists = prev.some(
+            (s) => s.id === liveItem.id || s.liveSnapshot.matchId === liveItem.matchId
+          );
+          if (exists) return prev;
+          const next = [
+            {
+              id: liveItem.id,
+              savedAt: Date.now(),
+              origin: 'live-click' as const,
+              liveSnapshot: liveItem,
+            },
+            ...prev,
+          ].slice(0, 25);
+          saveGamesToStorage(next);
+          return next;
+        });
+      }
+    }
+  }, [selectedRef, board]);
+
   const heroMap = useMemo(() => {
     const m = new Map<number, GameBoardHeroMeta>();
     for (const h of board?.heroes ?? []) {
@@ -235,24 +482,67 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
     return m;
   }, [board?.heroes]);
 
+  const selectedSavedItem: SavedInspectedGame | null = useMemo(() => {
+    if (!selectedRef) return null;
+    if (selectedRef.kind === 'saved') {
+      return savedGames.find((s) => s.id === selectedRef.id) ?? null;
+    }
+    if (selectedRef.kind === 'live') {
+      return (
+        savedGames.find(
+          (s) => s.id === selectedRef.id || `live_${s.liveSnapshot.matchId}` === selectedRef.id
+        ) ?? null
+      );
+    }
+    return null;
+  }, [savedGames, selectedRef]);
+
   const selectedLive: GameBoardLiveItem | null = useMemo(() => {
-    if (!board || selectedRef?.kind !== 'live') return null;
-    return board.liveGames.find((g) => g.id === selectedRef.id) ?? null;
-  }, [board, selectedRef]);
+    if (!selectedRef) return null;
+    if (selectedRef.kind === 'live') {
+      const fromBoard = board?.liveGames.find((g) => g.id === selectedRef.id) ?? null;
+      if (fromBoard) return fromBoard;
+      return selectedSavedItem?.liveSnapshot ?? null;
+    }
+    if (selectedRef.kind === 'saved') {
+      if (!selectedSavedItem) return null;
+      const liveMatch = board?.liveGames.find(
+        (g) =>
+          g.id === selectedSavedItem.id ||
+          g.matchId === selectedSavedItem.liveSnapshot.matchId
+      );
+      return liveMatch ?? selectedSavedItem.liveSnapshot;
+    }
+    return null;
+  }, [board?.liveGames, selectedRef, selectedSavedItem]);
 
   const selectedUpcoming: GameBoardUpcomingItem | null = useMemo(() => {
     if (!board || selectedRef?.kind !== 'upcoming') return null;
     return board.upcomingGames.find((g) => g.id === selectedRef.id) ?? null;
   }, [board, selectedRef]);
 
-  const handleSelectGame = useCallback((next: SelectedItemRef) => {
-    setSelectedRef(next);
-    setSelectedMarketIdx(0);
-    setSwappedSides(false);
-    setCustomRadHeroes(null);
-    setCustomDireHeroes(null);
-    setEvalError(null);
-  }, []);
+  const handleSelectGame = useCallback(
+    (next: SelectedItemRef) => {
+      if (next.kind === 'live' && board) {
+        const liveItem = board.liveGames.find((g) => g.id === next.id);
+        if (liveItem) {
+          upsertSavedGame({
+            id: liveItem.id,
+            savedAt: Date.now(),
+            origin: 'live-click',
+            liveSnapshot: liveItem,
+          });
+        }
+      }
+      setSelectedRef(next);
+      setSelectedMarketIdx(0);
+      setSwappedSides(false);
+      setCustomRadHeroes(null);
+      setCustomDireHeroes(null);
+      setEvalError(null);
+    },
+    [board, upsertSavedGame]
+  );
 
   // Derive active Radiant / Dire hero arrays (5 slots each, 0 = empty)
   const activeRadHeroes = useMemo<number[]>(() => {
@@ -267,8 +557,49 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
 
   const hasCustomDraft = customRadHeroes !== null || customDireHeroes !== null;
 
-  // Build evaluation request for current selection
+  // Signature of static team + player + hero draft state (independent of live game clock or score ticks)
+  const draftSignature = useMemo<string | null>(() => {
+    if (selectedLive) {
+      return `live:${selectedLive.radiantTeamId}:${selectedLive.direTeamId}:${selectedLive.radiantName}:${selectedLive.direName}:${activeRadHeroes.join(',')}:${activeDireHeroes.join(',')}:${selectedLive.marketType}`;
+    }
+    if (selectedUpcoming) {
+      const mkt = selectedUpcoming.markets[selectedMarketIdx] ?? selectedUpcoming.markets[0];
+      return `upcoming:${selectedUpcoming.id}:${swappedSides ? 'swap' : 'norm'}:${activeRadHeroes.join(',')}:${activeDireHeroes.join(',')}:${mkt?.id ?? '0'}`;
+    }
+    return null;
+  }, [
+    selectedLive,
+    selectedUpcoming,
+    selectedMarketIdx,
+    swappedSides,
+    activeRadHeroes,
+    activeDireHeroes,
+  ]);
+
+  // Immediately hydrate from cached static evaluation when switching back to an already-clicked game
+  useEffect(() => {
+    if (!draftSignature) return;
+    const cached = evalCacheRef.current.get(draftSignature);
+    if (cached) {
+      setEvaluation(cached);
+    }
+  }, [draftSignature]);
+
+  // Build evaluation request for current selection, attaching cachedStaticModel so server skips re-computing static team/player/hero features
   const evalPayload = useMemo<GameEvaluationRequest | null>(() => {
+    const cachedEval = draftSignature ? evalCacheRef.current.get(draftSignature) : undefined;
+    const cachedStaticModel = cachedEval
+      ? {
+          rawModelRadProb: cachedEval.rawModelRadProb,
+          logisticProb: cachedEval.logisticProb,
+          gbdtProb: cachedEval.gbdtProb,
+          neuralProb: cachedEval.neuralProb,
+          ensembleStd: cachedEval.ensembleStd,
+          ratingUncertainty: cachedEval.ratingUncertainty,
+          draftResidualLogit: cachedEval.draftResidualLogit,
+        }
+      : undefined;
+
     if (selectedLive) {
       return {
         radiantTeamId: selectedLive.radiantTeamId > 0 ? selectedLive.radiantTeamId : null,
@@ -296,10 +627,11 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
         direBestAsk: selectedLive.direBestAsk,
         takerFeeRate: selectedLive.takerFeeRate,
         feeExponent: selectedLive.feeExponent,
-        isLive: true,
+        isLive: selectedLive.source !== 'Forward Ledger',
         isCustomDraft: hasCustomDraft,
         gameTime: selectedLive.gameTime,
         bankrollUsd,
+        cachedStaticModel,
       };
     }
 
@@ -340,11 +672,13 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
         isLive: false,
         isCustomDraft: hasCustomDraft,
         bankrollUsd,
+        cachedStaticModel,
       };
     }
 
     return null;
   }, [
+    draftSignature,
     selectedLive,
     selectedUpcoming,
     selectedMarketIdx,
@@ -355,17 +689,43 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
     bankrollUsd,
   ]);
 
-  // Run fast server evaluation whenever selection, draft, side swap, market, or bankroll changes
+  // Coarse trigger key so 30s board refreshes only re-run delta evaluation when draft, market price (>=0.5c), 2:00 cutoff, bankroll, or manual Re-Price changes
+  const evalTriggerKey = useMemo<string | null>(() => {
+    if (!evalPayload || !draftSignature) return null;
+    const midRad = evalPayload.marketMidRad ?? 0.5;
+    const midDire = evalPayload.marketMidDire ?? 0.5;
+    const midBucket = Math.round(midRad * 200);
+    const radAskBucket = Math.round((evalPayload.radBestAsk ?? midRad) * 200);
+    const direAskBucket = Math.round((evalPayload.direBestAsk ?? midDire) * 200);
+    const cutoffState = evalPayload.isLive
+      ? (evalPayload.gameTime ?? 0) <= 120
+        ? 'pre2m'
+        : 'post2m'
+      : 'nonlive';
+    return `${draftSignature}|${midBucket}|${radAskBucket}|${direAskBucket}|${cutoffState}|${Math.round(bankrollUsd)}|${evalNonce}`;
+  }, [evalPayload, draftSignature, bankrollUsd, evalNonce]);
+
+  const evalPayloadRef = useRef<GameEvaluationRequest | null>(null);
+  evalPayloadRef.current = evalPayload;
+  const draftSignatureRef = useRef<string | null>(null);
+  draftSignatureRef.current = draftSignature;
+
+  // Run fast server evaluation only when evalTriggerKey changes
   useEffect(() => {
-    if (!evalPayload || !board?.modelReady) return;
+    const payload = evalPayloadRef.current;
+    const sig = draftSignatureRef.current;
+    if (!evalTriggerKey || !payload || !board?.modelReady) return;
     const seq = ++evalSeqRef.current;
     setEvaluating(true);
     setEvalError(null);
 
     const timer = window.setTimeout(() => {
-      void evaluateGameDetail(evalPayload)
+      void evaluateGameDetail(payload)
         .then((res) => {
           if (seq !== evalSeqRef.current) return;
+          if (sig) {
+            evalCacheRef.current.set(sig, res);
+          }
           setEvaluation(res);
           setEvalError(null);
         })
@@ -379,11 +739,11 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
     }, 60);
 
     return () => window.clearTimeout(timer);
-  }, [evalPayload, board?.modelReady, evalNonce]);
+  }, [evalTriggerKey, board?.modelReady]);
 
   const filteredLive = useMemo(() => {
     const list = board?.liveGames ?? [];
-    if (railFilter === 'upcoming') return [];
+    if (railFilter === 'upcoming' || railFilter === 'saved') return [];
     const q = searchQuery.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
@@ -395,9 +755,22 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
     );
   }, [board?.liveGames, railFilter, searchQuery]);
 
+  const filteredSaved = useMemo(() => {
+    if (railFilter === 'live' || railFilter === 'upcoming') return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return savedGames;
+    return savedGames.filter(
+      (item) =>
+        item.liveSnapshot.radiantName.toLowerCase().includes(q) ||
+        item.liveSnapshot.direName.toLowerCase().includes(q) ||
+        item.liveSnapshot.leagueName.toLowerCase().includes(q) ||
+        item.liveSnapshot.polymarketEventTitle.toLowerCase().includes(q)
+    );
+  }, [savedGames, railFilter, searchQuery]);
+
   const filteredUpcoming = useMemo(() => {
     const list = board?.upcomingGames ?? [];
-    if (railFilter === 'live') return [];
+    if (railFilter === 'live' || railFilter === 'saved') return [];
     const q = searchQuery.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
@@ -498,7 +871,7 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
       {board && !board.modelReady && (
         <div className="p-3.5 bg-amber-950/30 border border-amber-800/60 rounded-lg flex items-center justify-between gap-3 text-xs text-amber-200">
           <span>
-            Server ensemble is warming up on recent OpenDota pro matches. Live &amp; upcoming markets are shown below; full probability evaluations activate automatically in a few seconds.
+            Server ensemble is warming up on recent pro matches ({board.dataSource || 'seed + Hawk.live backup'}). Live &amp; upcoming markets are shown below; full probability evaluations activate automatically in a few seconds.
           </span>
           <button
             type="button"
@@ -512,7 +885,7 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
 
       {/* Master-Detail Workspace Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-[340px_minmax(0,1fr)] xl:grid-cols-[370px_minmax(0,1fr)] gap-4 items-start">
-        {/* LEFT RAIL: Live & Upcoming Games */}
+        {/* LEFT RAIL: Live, Saved & Upcoming Games */}
         <section className="bg-[#111827] border border-slate-800 rounded-lg overflow-hidden flex flex-col lg:max-h-[calc(100vh-112px)]">
           {/* Rail Header + Filter Controls */}
           <div className="p-3 border-b border-slate-800 space-y-2.5 shrink-0">
@@ -545,12 +918,13 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-1 bg-[#0B0F17] p-0.5 rounded border border-slate-800">
+            <div className="grid grid-cols-4 gap-1 bg-[#0B0F17] p-0.5 rounded border border-slate-800">
               {(
                 [
                   { id: 'all', label: 'All' },
                   { id: 'live', label: `Live (${board?.liveGames.length ?? 0})` },
-                  { id: 'upcoming', label: `Upcoming (${board?.upcomingGames.length ?? 0})` },
+                  { id: 'saved', label: `Saved (${savedGames.length})` },
+                  { id: 'upcoming', label: `Next (${board?.upcomingGames.length ?? 0})` },
                 ] as const
               ).map((tab) => {
                 const active = railFilter === tab.id;
@@ -670,6 +1044,123 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
                   </div>
                 )}
 
+                {/* Saved & Inspected Games Group */}
+                {filteredSaved.length > 0 && (
+                  <div>
+                    <div className="px-3 py-1.5 bg-[#0B0F17]/90 border-b border-slate-800/80 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-sky-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Bookmark className="w-3 h-3" />
+                        <span>Saved &amp; Inspected</span>
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-400">
+                        {filteredSaved.length}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-800/60">
+                      {filteredSaved.map((saved) => {
+                        const game = saved.liveSnapshot;
+                        const isSelected =
+                          (selectedRef?.kind === 'saved' && selectedRef.id === saved.id) ||
+                          (selectedRef?.kind === 'live' && selectedRef.id === saved.id);
+                        const isCurrentlyLive = (board?.liveGames ?? []).some(
+                          (lg) => lg.id === saved.id || lg.matchId === game.matchId
+                        );
+                        return (
+                          <div
+                            key={saved.id}
+                            className={`w-full text-left px-3 py-2.5 transition-colors flex items-start justify-between gap-2 ${
+                              isSelected ? 'bg-slate-800/80' : 'hover:bg-slate-800/35'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleSelectGame({ kind: 'saved', id: saved.id })}
+                              className="flex-1 text-left min-w-0"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 mb-1">
+                                <span className="truncate">
+                                  {saved.origin === 'forward-ledger'
+                                    ? `Ledger · ${game.polymarketMarketLabel || game.leagueName}`
+                                    : game.polymarketMarketLabel || game.leagueName}
+                                </span>
+                                <span
+                                  className={`font-mono tabular-nums shrink-0 ${
+                                    isCurrentlyLive ? 'text-emerald-400' : 'text-sky-400'
+                                  }`}
+                                >
+                                  {isCurrentlyLive
+                                    ? `Live ${fmtGameClock(game.gameTime)}`
+                                    : saved.ledgerEntry
+                                    ? saved.ledgerEntry.status === 'settled'
+                                      ? `Settled (${saved.ledgerEntry.actualRadiantWin ? 'Rad' : 'Dire'})`
+                                      : 'Pick-10 Log'
+                                    : 'Saved Snapshot'}
+                                </span>
+                              </div>
+
+                              <div className="space-y-1 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-slate-100 truncate">
+                                    <span className="text-emerald-400/90 mr-1.5 font-mono text-[10px]">
+                                      R
+                                    </span>
+                                    {game.radiantName}
+                                  </span>
+                                  <span className="font-mono tabular-nums text-slate-200 shrink-0">
+                                    {fmtCents(game.marketMidRad)}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-slate-100 truncate">
+                                    <span className="text-rose-400/90 mr-1.5 font-mono text-[10px]">
+                                      D
+                                    </span>
+                                    {game.direName}
+                                  </span>
+                                  <span className="font-mono tabular-nums text-slate-200 shrink-0">
+                                    {fmtCents(game.marketMidDire)}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-400">
+                                <span>
+                                  {game.pickedCount}/10 picks · #{game.matchId}
+                                </span>
+                                {saved.ledgerEntry ? (
+                                  <span
+                                    className={
+                                      saved.ledgerEntry.recommendation === 'Buy Radiant'
+                                        ? 'text-emerald-400'
+                                        : saved.ledgerEntry.recommendation === 'Buy Dire'
+                                        ? 'text-rose-400'
+                                        : 'text-slate-400'
+                                    }
+                                  >
+                                    {saved.ledgerEntry.recommendation} (
+                                    {fmtSignedPct(saved.ledgerEntry.evPct)})
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-500">Static Cached</span>
+                                )}
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSavedGame(saved.id)}
+                              title="Remove from Saved Games"
+                              className="p-1 text-slate-500 hover:text-slate-300 rounded shrink-0"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Upcoming Games Group */}
                 {filteredUpcoming.length > 0 && (
                   <div>
@@ -748,11 +1239,13 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
                   </div>
                 )}
 
-                {filteredLive.length === 0 && filteredUpcoming.length === 0 && (
-                  <div className="p-6 text-center text-xs text-slate-400">
-                    No matching Polymarket Dota 2 games right now.
-                  </div>
-                )}
+                {filteredLive.length === 0 &&
+                  filteredSaved.length === 0 &&
+                  filteredUpcoming.length === 0 && (
+                    <div className="p-6 text-center text-xs text-slate-400">
+                      No matching Polymarket Dota 2 games right now.
+                    </div>
+                  )}
               </>
             )}
           </div>
@@ -763,20 +1256,141 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
           {!selectedLive && !selectedUpcoming ? (
             <div className="bg-[#111827] border border-slate-800 rounded-lg p-10 text-center space-y-2">
               <Swords className="w-6 h-6 text-slate-500 mx-auto" />
-              <div className="text-sm font-medium text-slate-200">Select a Live or Upcoming Game</div>
+              <div className="text-sm font-medium text-slate-200">Select a Live, Saved, or Upcoming Game</div>
               <p className="text-xs text-slate-400 max-w-md mx-auto">
-                Choose any active or upcoming Polymarket Dota 2 match on the left to inspect real CLOB L2 orderbook pricing, Glicko-2 team ratings, Patch side splits, 5v5 draft counters, and model fair value.
+                Choose any active, saved, or upcoming Polymarket Dota 2 match on the left (or click any row in Forward Ledger) to inspect real CLOB L2 orderbook pricing, Glicko-2 team ratings, Patch side splits, 5v5 draft counters, and model fair value.
               </p>
             </div>
           ) : (
             <>
+              {/* Captured Pick-10 Forward Ledger Snapshot Banner (when inspecting a Forward Ledger entry) */}
+              {selectedSavedItem?.ledgerEntry && (
+                <div className="bg-[#111827] border border-sky-800/60 rounded-lg p-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-sky-400 uppercase tracking-wider text-[11px]">
+                        Forward Ledger Pick-10 Snapshot
+                      </span>
+                      <span className="text-slate-500">·</span>
+                      <span className="font-mono tabular-nums text-slate-300">
+                        Match #{selectedSavedItem.ledgerEntry.matchId}
+                      </span>
+                      <span className="text-slate-500">·</span>
+                      <span className="font-mono tabular-nums text-slate-400">
+                        Captured {new Date(selectedSavedItem.ledgerEntry.capturedAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <span
+                      className={`font-mono tabular-nums text-xs font-semibold ${
+                        selectedSavedItem.ledgerEntry.status === 'settled'
+                          ? selectedSavedItem.ledgerEntry.actualRadiantWin
+                            ? 'text-emerald-400'
+                            : 'text-rose-400'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {selectedSavedItem.ledgerEntry.status === 'settled'
+                        ? `Settled: ${
+                            selectedSavedItem.ledgerEntry.actualRadiantWin
+                              ? selectedSavedItem.ledgerEntry.radiantName
+                              : selectedSavedItem.ledgerEntry.direName
+                          } Won (${selectedSavedItem.ledgerEntry.settlementMethod ?? 'polymarket-resolution'})`
+                        : 'Pending Settlement'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 pt-1 text-xs font-mono tabular-nums">
+                    <div className="bg-[#0B0F17] border border-slate-800/80 rounded p-2">
+                      <div className="text-[10px] text-slate-500 font-sans">Pick-10 Signal</div>
+                      <div
+                        className={`font-semibold ${
+                          selectedSavedItem.ledgerEntry.recommendation === 'Buy Radiant'
+                            ? 'text-emerald-400'
+                            : selectedSavedItem.ledgerEntry.recommendation === 'Buy Dire'
+                            ? 'text-rose-400'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {selectedSavedItem.ledgerEntry.recommendation}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F17] border border-slate-800/80 rounded p-2">
+                      <div className="text-[10px] text-slate-500 font-sans">Model Fair (R/D)</div>
+                      <div className="text-slate-200">
+                        {fmtPct(selectedSavedItem.ledgerEntry.anchoredRadProb)} /{' '}
+                        {fmtPct(1 - selectedSavedItem.ledgerEntry.anchoredRadProb)}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F17] border border-slate-800/80 rounded p-2">
+                      <div className="text-[10px] text-slate-500 font-sans">Clean Mid / Fill</div>
+                      <div className="text-slate-200">
+                        {fmtCents(
+                          selectedSavedItem.ledgerEntry.l2MidRad ??
+                            selectedSavedItem.ledgerEntry.marketMidRad
+                        )}{' '}
+                        /{' '}
+                        {fmtCents(
+                          selectedSavedItem.ledgerEntry.fillPrice ??
+                            (selectedSavedItem.ledgerEntry.recommendation === 'Buy Dire'
+                              ? selectedSavedItem.ledgerEntry.direBook?.bestAsk
+                              : selectedSavedItem.ledgerEntry.radiantBook?.bestAsk)
+                        )}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F17] border border-slate-800/80 rounded p-2">
+                      <div className="text-[10px] text-slate-500 font-sans">Net EV at Pick 10</div>
+                      <div className="text-emerald-400">
+                        {fmtSignedPct(selectedSavedItem.ledgerEntry.evPct)}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F17] border border-slate-800/80 rounded p-2">
+                      <div className="text-[10px] text-slate-500 font-sans">Stake / Fee</div>
+                      <div className="text-slate-200">
+                        ${selectedSavedItem.ledgerEntry.intendedStakeUsd.toFixed(2)} / $
+                        {(selectedSavedItem.ledgerEntry.feeUsd ?? 0).toFixed(2)}
+                      </div>
+                    </div>
+                    <div className="bg-[#0B0F17] border border-slate-800/80 rounded p-2">
+                      <div className="text-[10px] text-slate-500 font-sans">Realized P&amp;L</div>
+                      <div
+                        className={
+                          selectedSavedItem.ledgerEntry.status !== 'settled'
+                            ? 'text-slate-400'
+                            : selectedSavedItem.ledgerEntry.pnlUsd > 0
+                            ? 'text-emerald-400 font-semibold'
+                            : selectedSavedItem.ledgerEntry.pnlUsd < 0
+                            ? 'text-rose-400 font-semibold'
+                            : 'text-slate-300'
+                        }
+                      >
+                        {selectedSavedItem.ledgerEntry.status !== 'settled'
+                          ? 'Open'
+                          : `${selectedSavedItem.ledgerEntry.pnlUsd >= 0 ? '+' : ''}$${selectedSavedItem.ledgerEntry.pnlUsd.toFixed(2)}`}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Match Header & Controls */}
               <div className="bg-[#111827] border border-slate-800 rounded-lg p-4 space-y-3">
                 <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400">
-                      <span className={selectedLive ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
-                        {selectedLive ? 'LIVE' : 'UPCOMING'}
+                      <span
+                        className={
+                          selectedLive
+                            ? selectedLive.source === 'Forward Ledger'
+                              ? 'text-sky-400 font-semibold'
+                              : 'text-emerald-400 font-semibold'
+                            : 'text-amber-400 font-semibold'
+                        }
+                      >
+                        {selectedLive
+                          ? selectedLive.source === 'Forward Ledger'
+                            ? 'INSPECTED LEDGER MAP'
+                            : 'LIVE'
+                          : 'UPCOMING'}
                       </span>
                       <span className="text-slate-600">·</span>
                       <span className="truncate">
@@ -793,6 +1407,14 @@ export function GameHubView({ initialBoard, onBoardUpdated }: GameHubViewProps) 
                             : `Drafting ${selectedLive.pickedCount}/10`
                           : fmtStartTime(selectedUpcoming?.startTime ?? null)}
                       </span>
+                      {selectedLive && (
+                        <>
+                          <span className="text-slate-600">·</span>
+                          <span className="text-[11px] font-mono text-sky-400">
+                            Static Model Cached · Live Delta Sync
+                          </span>
+                        </>
+                      )}
                     </div>
 
                     <h1 className="mt-1 text-lg sm:text-xl font-bold tracking-tight text-slate-100 flex flex-wrap items-center gap-x-2">

@@ -40,6 +40,7 @@ type FilterMode = 'all' | 'bets' | 'pending' | 'settled' | 'passed';
 interface ForwardLedgerViewProps {
   initialLedger?: ForwardLedgerResponse | null;
   onLedgerUpdated?: (ledger: ForwardLedgerResponse) => void;
+  onInspectEntry?: (entry: ForwardLedgerEntry) => void;
 }
 
 const AWS_RUNBOOK_SNIPPET = `# 1. Launch Ubuntu 24.04 EC2 (t3.small) in AWS eu-west-2 (London)
@@ -113,6 +114,7 @@ function formatBookSourceLabel(source: 'clob-l2' | 'gamma-bbo' | 'mid-fallback')
 export function ForwardLedgerView({
   initialLedger = null,
   onLedgerUpdated,
+  onInspectEntry,
 }: ForwardLedgerViewProps) {
   const [ledger, setLedger] = useState<ForwardLedgerResponse | null>(initialLedger);
   const [loading, setLoading] = useState(!initialLedger);
@@ -411,8 +413,8 @@ export function ForwardLedgerView({
               {runtime?.openDotaRateLimited ? (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-amber-400 font-mono">
-                    OpenDota quota limited (Hawk + Polymarket active)
+                  <span className="text-emerald-400 font-mono">
+                    Backup Stats Active (Hawk.live + Seed Cache)
                   </span>
                 </>
               ) : runtime?.openDotaRemainingDay !== null &&
@@ -420,7 +422,7 @@ export function ForwardLedgerView({
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums text-slate-500">
-                    OpenDota {runtime.openDotaRemainingDay}/day left
+                    OpenDota {runtime.openDotaRemainingDay}/day left + Hawk.live
                   </span>
                 </>
               ) : null}
@@ -1056,26 +1058,35 @@ export function ForwardLedgerView({
                   return (
                     <tr
                       key={entry.id}
-                      className="hover:bg-slate-800/35 transition-colors align-top"
+                      onClick={() => onInspectEntry?.(entry)}
+                      title="Click to inspect full 5v5 draft, player stats, Glicko-2 ratings, and L2 orderbook"
+                      className="hover:bg-slate-800/50 cursor-pointer transition-colors align-top group"
                     >
                       <td className="py-3 px-4 whitespace-nowrap font-mono tabular-nums">
-                        <div className="text-slate-200">{formatTimestamp(entry.capturedAt)}</div>
+                        <div className="text-slate-200 group-hover:text-amber-300 transition-colors">
+                          {formatTimestamp(entry.capturedAt)}
+                        </div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
                           {formatGameClock(entry.gameTimeAtCapture)} · {entry.liveSource}
                         </div>
                       </td>
 
                       <td className="py-3 px-4 min-w-[230px]">
-                        <div className="font-medium text-slate-100">
-                          <span className="text-emerald-400/90">{entry.radiantName}</span>
-                          <span className="text-slate-500 mx-1.5">vs</span>
-                          <span className="text-red-400/90">{entry.direName}</span>
+                        <div className="font-medium text-slate-100 flex items-center gap-2">
+                          <span>
+                            <span className="text-emerald-400/90">{entry.radiantName}</span>
+                            <span className="text-slate-500 mx-1.5">vs</span>
+                            <span className="text-red-400/90">{entry.direName}</span>
+                          </span>
+                          <span className="text-[11px] font-mono text-amber-400 opacity-80 group-hover:opacity-100">
+                            Inspect →
+                          </span>
                         </div>
                         <div className="text-[11px] text-slate-400 mt-0.5">
                           {entry.polymarketMarketLabel} · {entry.leagueName}
                         </div>
                         <div className="text-[11px] text-slate-500 mt-1 truncate max-w-[300px]" title={`Rad: ${formatDraftHeroes(entry.radiantHeroes)} | Dire: ${formatDraftHeroes(entry.direHeroes)}`}>
-                          R: {formatDraftHeroes(entry.radiantHeroes)}
+                          R: {formatDraftHeroes(entry.radiantHeroes)} · D: {formatDraftHeroes(entry.direHeroes)}
                         </div>
                       </td>
 
