@@ -1033,9 +1033,22 @@ export function ForwardLedgerView({
                       ? 'text-rose-400'
                       : 'text-slate-300';
                   return (
-                    <tr key={sv.id} className="hover:bg-slate-800/30 transition-colors">
+                    <tr
+                      key={sv.id}
+                      className={`hover:bg-slate-800/30 transition-colors ${
+                        sv.exploratory ? 'bg-[#0E1420]/50 text-slate-400' : ''
+                      }`}
+                    >
                       <td className="py-2.5 px-4 whitespace-nowrap font-semibold text-slate-100">
-                        {sv.id}
+                        <span>{sv.id}</span>
+                        {sv.exploratory && (
+                          <span
+                            className="ml-2 text-[10px] font-sans font-medium uppercase tracking-wider text-amber-400/90"
+                            title="Exploratory: scores the full-draft model with empty hero slots; excluded from decision rules until a partial-draft model is trained."
+                          >
+                            exploratory
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 font-sans text-slate-300">
                         <span>{sv.probabilityRule}</span>

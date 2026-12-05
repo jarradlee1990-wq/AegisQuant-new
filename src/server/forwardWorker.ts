@@ -86,7 +86,10 @@ export interface ForwardWorkerDeps {
   }>;
   fetchRecentProMatches: (limit: number, forceRefresh: boolean) => Promise<ProMatchRecord[]>;
   fetchMatchById: (matchId: number) => Promise<ProMatchRecord | null>;
-  fetchLiveMatches: (forceRefresh: boolean) => Promise<LiveOpenDotaMatch[]>;
+  fetchLiveMatches: (
+    forceRefresh: boolean,
+    isPrioritySeries?: (team1Name: string, team2Name: string) => boolean
+  ) => Promise<LiveOpenDotaMatch[]>;
   fetchPolymarketEvents: (forceRefresh: boolean) => Promise<PolymarketEvent[]>;
   fetchPolymarketMarketResolution: (marketId: string) => Promise<{
     resolved: boolean;
@@ -771,10 +774,15 @@ export class ForwardLedgerWorker {
     let capturedNow = 0;
 
     try {
-      const [liveMatches, polyEvents] = await Promise.all([
-        this.deps.fetchLiveMatches(true),
-        this.deps.fetchPolymarketEvents(true),
-      ]);
+      // Fetch Polymarket active map events first so Hawk.live only fast-polls detail pages
+      // for Polymarket-matched series in draft or within 5 minutes after Pick 10.
+      const polyEvents = await this.deps.fetchPolymarketEvents(true);
+      const isPriorityPolymarketSeries = (team1Name: string, team2Name: string): boolean => {
+        if (!team1Name || !team2Name) return false;
+        const m = findMatchingPolymarketEvent(team1Name, team2Name, polyEvents, 'map');
+        return Boolean(m && m.market.marketType === 'map');
+      };
+      const liveMatches = await this.deps.fetchLiveMatches(true, isPriorityPolymarketSeries);
 
       this.runtime.activeLiveCount = liveMatches.length;
       this.runtime.lastScanAt = nowMs;
@@ -813,6 +821,7 @@ export class ForwardLedgerWorker {
         mapNumber: number | null;
         radiantName: string;
         direName: string;
+        radiantSideConfirmed: boolean;
         marketId: string;
         stage: PricePathSnapshot['snapshot_stage'];
         postPick10Sec: number | null;
@@ -844,6 +853,8 @@ export class ForwardLedgerWorker {
           map_number: params.mapNumber,
           radiant_name: params.radiantName,
           dire_name: params.direName,
+          team_for_mid: params.radiantName,
+          radiant_side_confirmed: params.radiantSideConfirmed,
           polymarket_market_id: params.marketId,
           snapshot_stage: params.stage,
           post_pick10_sec: params.postPick10Sec,
@@ -874,7 +885,9 @@ export class ForwardLedgerWorker {
         const radHeroes = radPlayers.map((p) => p.hero_id).filter((h) => h > 0);
         const direHeroes = direPlayers.map((p) => p.hero_id).filter((h) => h > 0);
         const pickedCount = radHeroes.length + direHeroes.length;
-        const trajKey = `${live.match_id}:${matched.market.id}`;
+        // Key trackers by stable polymarket_market_id so pre-draft synthetic hawk-s<series>-g<map>
+        // seamlessly aligns and re-keys once Hawk.live creates the real hawk-<id> map!
+        const trajKey = matched.market.id;
 
         const { event, market, swapped } = matched;
         const mMidRad = clampNumber(swapped ? market.prices[1] : market.prices[0], 0.01, 0.99);
@@ -895,6 +908,10 @@ export class ForwardLedgerWorker {
           typeof live.ban_count === 'number' && Number.isFinite(live.ban_count)
             ? live.ban_count
             : null;
+        const radiantSideConfirmed =
+          live.radiant_side_confirmed !== undefined
+            ? live.radiant_side_confirmed
+            : !live.match_id.startsWith('hawk-s');
 
         let tracker: PricePathMapTracker | undefined = this.pricePathLogger.trackers.get(trajKey);
         if (!tracker) {
@@ -905,6 +922,7 @@ export class ForwardLedgerWorker {
             mapNumber: live.map_number ?? null,
             radiantName: live.radiant_name,
             direName: live.dire_name,
+            radiantSideConfirmed,
             radTokenId: rTok,
             direTokenId: dTok,
             fallbackMidRad: mMidRad,
@@ -927,6 +945,44 @@ export class ForwardLedgerWorker {
           };
           this.pricePathLogger.trackers.set(trajKey, tracker);
         } else {
+          // If an earlier pre-draft snapshot used synthetic hawk-s<series>-g<map> (or unconfirmed Radiant),
+          // re-key the tracker & rewrite earlier price-path rows (flipping mid_rad/bid/ask if Radiant swapped).
+          const transitionedToConfirmedMap =
+            radiantSideConfirmed &&
+            (!tracker.radiantSideConfirmed ||
+              (tracker.matchKey.startsWith('hawk-s') && tracker.matchKey !== live.match_id));
+          if (transitionedToConfirmedMap) {
+            const flippedSides =
+              teamNamesMatch(tracker.radiantName, live.dire_name) &&
+              teamNamesMatch(tracker.direName, live.radiant_name);
+            if (flippedSides) {
+              for (const k of [7, 8, 9] as const) {
+                const m = tracker.milestones[k];
+                if (m) {
+                  tracker.milestones[k] = { midRad: roundTo(1 - m.midRad, 4), at: m.at };
+                }
+              }
+            }
+            const oldMatchKey = tracker.matchKey;
+            tracker.matchKey = live.match_id;
+            tracker.radiantName = live.radiant_name;
+            tracker.direName = live.dire_name;
+            tracker.radiantSideConfirmed = true;
+            await this.pricePathLogger.realignPreDraftRows({
+              marketId: market.id,
+              oldMatchKey,
+              newMatchKey: live.match_id,
+              confirmedRadiantName: live.radiant_name,
+              confirmedDireName: live.dire_name,
+              flippedSides,
+            });
+          } else if (radiantSideConfirmed && !tracker.matchKey.startsWith('hawk-s')) {
+            tracker.matchKey = live.match_id;
+            tracker.radiantName = live.radiant_name;
+            tracker.direName = live.dire_name;
+            tracker.radiantSideConfirmed = true;
+          }
+
           tracker.updatedAt = nowMs;
           tracker.radTokenId = rTok ?? tracker.radTokenId;
           tracker.direTokenId = dTok ?? tracker.direTokenId;
@@ -962,10 +1018,11 @@ export class ForwardLedgerWorker {
             await this.pricePathLogger.appendSnapshot(
               buildPricePathSnapshot({
                 tsMs: nowMs,
-                matchKey: live.match_id,
+                matchKey: tracker.matchKey,
                 mapNumber: live.map_number ?? null,
                 radiantName: live.radiant_name,
                 direName: live.dire_name,
+                radiantSideConfirmed,
                 marketId: market.id,
                 stage: shouldLogPreDraft ? 'pre_draft' : 'pick',
                 postPick10Sec: null,
@@ -1316,10 +1373,11 @@ export class ForwardLedgerWorker {
         await this.pricePathLogger.appendSnapshot(
           buildPricePathSnapshot({
             tsMs: nowMs,
-            matchKey: live.match_id,
+            matchKey: tracker.matchKey,
             mapNumber: live.map_number ?? null,
             radiantName: live.radiant_name,
             direName: live.dire_name,
+            radiantSideConfirmed,
             marketId: market.id,
             stage: 'post_pick10',
             postPick10Sec: 0,
@@ -1458,6 +1516,7 @@ export class ForwardLedgerWorker {
               mapNumber: tracker.mapNumber,
               radiantName: tracker.radiantName,
               direName: tracker.direName,
+              radiantSideConfirmed: tracker.radiantSideConfirmed,
               marketId: tracker.marketId,
               stage: 'post_pick10',
               postPick10Sec: offsetSec,
@@ -2639,18 +2698,18 @@ export class ForwardLedgerWorker {
       'shadow_S4_skip_reason',
       'shadow_S4_won',
       'shadow_S4_pnl_usd',
-      'shadow_S2_p8_side',
-      'shadow_S2_p8_price',
-      'shadow_S2_p8_ev_pct',
-      'shadow_S2_p8_skip_reason',
-      'shadow_S2_p8_won',
-      'shadow_S2_p8_pnl_usd',
-      'shadow_S2_p9_side',
-      'shadow_S2_p9_price',
-      'shadow_S2_p9_ev_pct',
-      'shadow_S2_p9_skip_reason',
-      'shadow_S2_p9_won',
-      'shadow_S2_p9_pnl_usd',
+      'shadow_S2_p8_exploratory_side',
+      'shadow_S2_p8_exploratory_price',
+      'shadow_S2_p8_exploratory_ev_pct',
+      'shadow_S2_p8_exploratory_skip_reason',
+      'shadow_S2_p8_exploratory_won',
+      'shadow_S2_p8_exploratory_pnl_usd',
+      'shadow_S2_p9_exploratory_side',
+      'shadow_S2_p9_exploratory_price',
+      'shadow_S2_p9_exploratory_ev_pct',
+      'shadow_S2_p9_exploratory_skip_reason',
+      'shadow_S2_p9_exploratory_won',
+      'shadow_S2_p9_exploratory_pnl_usd',
     ];
 
     const shadowCols = (s: ShadowBetResult | null | undefined): string[] => [

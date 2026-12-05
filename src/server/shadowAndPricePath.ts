@@ -481,26 +481,32 @@ export function computeShadowVariantStats(entries: ForwardLedgerEntry[]): {
   }
 
   const partialS2: ShadowVariantStats[] = [
-    summarizeShadowSeries(
-      {
-        id: 'S2_p8',
-        label: 'S2 @ Pick 8 (Partial)',
-        probabilityRule: 'Mid + 1.0× partial residual (8/10)',
-        priceRule: 'Taker: $10 VWAP ask + fee',
-        thresholdRule: 'EV > 0%',
-      },
-      p8Rows
-    ),
-    summarizeShadowSeries(
-      {
-        id: 'S2_p9',
-        label: 'S2 @ Pick 9 (Partial)',
-        probabilityRule: 'Mid + 1.0× partial residual (9/10)',
-        priceRule: 'Taker: $10 VWAP ask + fee',
-        thresholdRule: 'EV > 0%',
-      },
-      p9Rows
-    ),
+    {
+      ...summarizeShadowSeries(
+        {
+          id: 'S2_p8',
+          label: 'S2_p8 (exploratory)',
+          probabilityRule: 'Exploratory · full-draft model on 8/10 heroes',
+          priceRule: 'Taker: $10 VWAP ask + fee',
+          thresholdRule: 'EV > 0% (not for decision rules)',
+        },
+        p8Rows
+      ),
+      exploratory: true,
+    },
+    {
+      ...summarizeShadowSeries(
+        {
+          id: 'S2_p9',
+          label: 'S2_p9 (exploratory)',
+          probabilityRule: 'Exploratory · full-draft model on 9/10 heroes',
+          priceRule: 'Taker: $10 VWAP ask + fee',
+          thresholdRule: 'EV > 0% (not for decision rules)',
+        },
+        p9Rows
+      ),
+      exploratory: true,
+    },
   ];
 
   return { variants, partialS2 };
@@ -525,6 +531,7 @@ export interface PricePathMapTracker {
   mapNumber: number | null;
   radiantName: string;
   direName: string;
+  radiantSideConfirmed: boolean;
   radTokenId: string | null;
   direTokenId: string | null;
   fallbackMidRad: number;
@@ -650,6 +657,102 @@ export class PricePathLogger {
     await this.writeChain;
   }
 
+  /**
+   * When Hawk.live creates the real activeMap (`hawk-<id>`) after an earlier synthetic pre-draft row
+   * (`hawk-s<series>-g<map>`), re-key those pre-draft rows to the real match_key and flip price/side
+   * columns if Radiant turned out to be Team 2.
+   */
+  public async realignPreDraftRows(params: {
+    marketId: string;
+    oldMatchKey: string;
+    newMatchKey: string;
+    confirmedRadiantName: string;
+    confirmedDireName: string;
+    flippedSides: boolean;
+  }): Promise<void> {
+    this.assertSafePath();
+    this.writeChain = this.writeChain
+      .then(async () => {
+        let raw = '';
+        try {
+          raw = await fs.readFile(this.filePath, 'utf8');
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') return;
+          throw err;
+        }
+
+        const lines = raw.split('\n');
+        let changed = false;
+        const nextLines: string[] = [];
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          let row: PricePathSnapshot;
+          try {
+            row = JSON.parse(trimmed) as PricePathSnapshot;
+          } catch {
+            nextLines.push(trimmed);
+            continue;
+          }
+
+          const matchesTarget =
+            row.polymarket_market_id === params.marketId &&
+            (row.match_key === params.oldMatchKey ||
+              (row.snapshot_stage === 'pre_draft' && row.match_key.startsWith('hawk-s')));
+
+          if (matchesTarget) {
+            row.match_key = params.newMatchKey;
+            row.radiant_name = params.confirmedRadiantName;
+            row.dire_name = params.confirmedDireName;
+            row.team_for_mid = params.confirmedRadiantName;
+            row.radiant_side_confirmed = true;
+
+            if (params.flippedSides) {
+              const prevRadBid = row.rad_bid;
+              const prevRadAsk = row.rad_ask;
+              const prevRadDepth = row.rad_depth_1c_usd;
+              row.rad_bid = row.dire_bid;
+              row.rad_ask = row.dire_ask;
+              row.rad_depth_1c_usd = row.dire_depth_1c_usd;
+              row.dire_bid = prevRadBid;
+              row.dire_ask = prevRadAsk;
+              row.dire_depth_1c_usd = prevRadDepth;
+              row.mid_rad =
+                typeof row.mid_rad === 'number' && Number.isFinite(row.mid_rad)
+                  ? roundTo(1 - row.mid_rad, 4)
+                  : null;
+              row.last_trade_price =
+                typeof row.last_trade_price === 'number' && Number.isFinite(row.last_trade_price)
+                  ? roundTo(1 - row.last_trade_price, 4)
+                  : null;
+            }
+            changed = true;
+          }
+          nextLines.push(JSON.stringify(row));
+        }
+
+        if (!changed) return;
+        const tmpPath = path.resolve(
+          this.dataDir,
+          `price-path.${process.pid}.${Date.now()}.tmp`
+        );
+        if (!tmpPath.startsWith(this.dataDir + path.sep)) {
+          throw new Error('Invalid temporary price-path boundary.');
+        }
+        await fs.writeFile(tmpPath, `${nextLines.join('\n')}\n`, 'utf8');
+        await fs.rename(tmpPath, this.filePath);
+      })
+      .catch((err) => {
+        console.error(
+          '[PricePathLogger] Pre-draft realignment error:',
+          err instanceof Error ? err.message : err
+        );
+      });
+    await this.writeChain;
+  }
+
   public async exportCsv(): Promise<string> {
     this.assertSafePath();
     const headers = [
@@ -658,6 +761,8 @@ export class PricePathLogger {
       'map_number',
       'radiant_name',
       'dire_name',
+      'team_for_mid',
+      'radiant_side_confirmed',
       'polymarket_market_id',
       'snapshot_stage',
       'post_pick10_sec',
@@ -707,6 +812,12 @@ export class PricePathLogger {
           escapeCsvCell(s.map_number ?? ''),
           escapeCsvCell(s.radiant_name, true),
           escapeCsvCell(s.dire_name, true),
+          escapeCsvCell(s.team_for_mid ?? s.radiant_name, true),
+          escapeCsvCell(
+            typeof s.radiant_side_confirmed === 'boolean'
+              ? String(s.radiant_side_confirmed)
+              : ''
+          ),
           escapeCsvCell(s.polymarket_market_id, true),
           escapeCsvCell(s.snapshot_stage, true),
           escapeCsvCell(s.post_pick10_sec ?? ''),

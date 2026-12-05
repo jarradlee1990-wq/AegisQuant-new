@@ -1476,23 +1476,68 @@ async function startServer() {
     series_score?: string;
     hawk_draft_clock?: number | null;
     ban_count?: number | null;
+    radiant_side_confirmed?: boolean;
   };
   let inFlightHawkLive: Promise<HawkLiveMatchRow[]> | null = null;
+  let hawkConsecutiveErrors = 0;
+  let hawkBackoffUntilMs = 0;
+  let lastGoodHawkRows: HawkLiveMatchRow[] = [];
+  let lastGoodHawkRowsAt = 0;
+  const HAWK_BACKOFF_BASE_MS = 10_000;
+  const HAWK_BACKOFF_MAX_MS = 300_000;
+  const HAWK_NON_DRAFT_DETAIL_TTL_MS = 15_000;
+
+  const triggerHawkBackoff = (reason: string): void => {
+    hawkConsecutiveErrors += 1;
+    const delayMs = Math.min(
+      HAWK_BACKOFF_MAX_MS,
+      HAWK_BACKOFF_BASE_MS * Math.pow(2, hawkConsecutiveErrors - 1)
+    );
+    hawkBackoffUntilMs = Date.now() + delayMs;
+    console.warn(
+      `[Hawk.live] Backoff triggered (reason=${reason}, attempt=${hawkConsecutiveErrors}): pausing Hawk.live requests for ${Math.round(delayMs / 1000)}s until ${new Date(hawkBackoffUntilMs).toISOString()}`
+    );
+  };
+
+  const resetHawkBackoffIfNeeded = (): void => {
+    if (hawkConsecutiveErrors > 0) {
+      console.log(
+        `[Hawk.live] Recovered after ${hawkConsecutiveErrors} failed attempt(s); resuming normal polling.`
+      );
+      hawkConsecutiveErrors = 0;
+      hawkBackoffUntilMs = 0;
+    }
+  };
+
+  const isTimeoutFetchError = (err: unknown): boolean => {
+    if (!err || typeof err !== 'object') return false;
+    const name = 'name' in err ? String((err as { name?: unknown }).name) : '';
+    const msg = 'message' in err ? String((err as { message?: unknown }).message) : '';
+    return name === 'TimeoutError' || name === 'AbortError' || /timeout|timed out|aborted/i.test(msg);
+  };
+
   const hawkSeriesDetailCache = new Map<
     string,
     {
       row: HawkLiveMatchRow;
       fetchedAt: number;
       signature: string;
-      isMidGamePast5m: boolean;
+      activeMapId: string | null;
+      pick10ObservedAtMs: number | null;
+      inDraftOrPost5m: boolean;
     }
   >();
 
   const fetchHawkLiveMatches = async (
     bypassCache: boolean,
-    teamNameToId: Map<string, number>
+    teamNameToId: Map<string, number>,
+    isPrioritySeries?: (team1Name: string, team2Name: string) => boolean
   ): Promise<HawkLiveMatchRow[]> => {
     const cacheKey = '__hawk_live_matches_v3';
+    const nowStart = Date.now();
+    if (nowStart < hawkBackoffUntilMs) {
+      return nowStart - lastGoodHawkRowsAt < 5 * 60 * 1000 ? lastGoodHawkRows : [];
+    }
     if (!bypassCache) {
       const cached = getCached<HawkLiveMatchRow[]>(cacheKey);
       if (cached) return cached;
@@ -1510,21 +1555,41 @@ async function startServer() {
         return 0;
       };
 
+      let sawBackoffError = false;
       try {
-        const homeRes = await fetch('https://hawk.live/', {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            Accept: 'text/html,application/xhtml+xml',
-          },
-          signal: AbortSignal.timeout(7000),
-        });
-        if (!homeRes.ok) return [];
+        let homeRes: globalThis.Response;
+        try {
+          homeRes = await fetch('https://hawk.live/', {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+              Accept: 'text/html,application/xhtml+xml',
+            },
+            signal: AbortSignal.timeout(7000),
+          });
+        } catch (err) {
+          if (isTimeoutFetchError(err)) {
+            triggerHawkBackoff('home_timeout');
+          }
+          return Date.now() - lastGoodHawkRowsAt < 5 * 60 * 1000 ? lastGoodHawkRows : [];
+        }
+
+        if (homeRes.status === 429 || homeRes.status === 403) {
+          triggerHawkBackoff(`home_http_${homeRes.status}`);
+          return Date.now() - lastGoodHawkRowsAt < 5 * 60 * 1000 ? lastGoodHawkRows : [];
+        }
+        if (!homeRes.ok) {
+          return Date.now() - lastGoodHawkRowsAt < 5 * 60 * 1000 ? lastGoodHawkRows : [];
+        }
+
         const homeHtml = await homeRes.text();
         const homeProps = parseHawkInertiaPage(homeHtml);
         const seriesList = Array.isArray(homeProps?.seriesList)
           ? (homeProps!.seriesList as Array<Record<string, unknown>>)
           : [];
         if (seriesList.length === 0) {
+          resetHawkBackoffIfNeeded();
+          lastGoodHawkRows = [];
+          lastGoodHawkRowsAt = Date.now();
           setCached(cacheKey, [], 8 * 1000);
           return [];
         }
@@ -1542,18 +1607,32 @@ async function startServer() {
           const seriesSlug = String(s.slug || '');
           if (!champSlug || !seriesSlug) return null;
 
+          const homeT1 = String((s.team1 as Record<string, unknown> | undefined)?.name || '').trim();
+          const homeT2 = String((s.team2 as Record<string, unknown> | undefined)?.name || '').trim();
+          const isPriority = isPrioritySeries ? isPrioritySeries(homeT1, homeT2) : true;
+
           const seriesCacheKey = `${champSlug}/${seriesSlug}`;
           const signature = `${String(s.currentMatchNumber ?? '')}:${Number(s.team1Score) || 0}-${Number(s.team2Score) || 0}`;
           const cachedSeries = hawkSeriesDetailCache.get(seriesCacheKey);
-          // Cost guardrail: only re-fetch Hawk detail pages at high frequency for series in a draft
-          // or under 5 minutes into gameplay; cache >5m mid-game series for 30s unless map/score changes.
+
+          // Hawk.live load guardrail:
+          // - Fetch detail pages on the fast 3s cycle ONLY for series that are in a draft or within
+          //   5 minutes after Pick 10 (and matched to a priority Polymarket series when filtered).
+          // - Keep all other series on the 15-second cycle unless map number / series score changes.
+          const isFastEligible = Boolean(
+            cachedSeries && cachedSeries.inDraftOrPost5m && isPriority
+          );
           if (
             cachedSeries &&
-            cachedSeries.isMidGamePast5m &&
             cachedSeries.signature === signature &&
-            nowMs - cachedSeries.fetchedAt < 30 * 1000
+            !isFastEligible &&
+            nowMs - cachedSeries.fetchedAt < HAWK_NON_DRAFT_DETAIL_TTL_MS
           ) {
             return cachedSeries.row;
+          }
+
+          if (Date.now() < hawkBackoffUntilMs) {
+            return cachedSeries?.row ?? null;
           }
 
           try {
@@ -1567,10 +1646,17 @@ async function startServer() {
                 signal: AbortSignal.timeout(7000),
               }
             );
-            if (!pageRes.ok) return null;
+            if (pageRes.status === 429 || pageRes.status === 403) {
+              if (!sawBackoffError) {
+                sawBackoffError = true;
+                triggerHawkBackoff(`detail_http_${pageRes.status}:${seriesCacheKey}`);
+              }
+              return cachedSeries?.row ?? null;
+            }
+            if (!pageRes.ok) return cachedSeries?.row ?? null;
             const props = parseHawkInertiaPage(await pageRes.text());
             const spd = props?.seriesPageData as Record<string, unknown> | undefined;
-            if (!spd) return null;
+            if (!spd) return cachedSeries?.row ?? null;
 
             const t1 = spd.team1 as Record<string, unknown> | undefined;
             const t2 = spd.team2 as Record<string, unknown> | undefined;
@@ -1692,28 +1778,58 @@ async function startServer() {
               series_score: `${t1Score}-${t2Score}`,
               hawk_draft_clock: hawkDraftClock,
               ban_count: banCount,
+              radiant_side_confirmed: Boolean(activeMap),
             };
+
+            const activeMapId = activeMap ? String(activeMap.id) : null;
+            const prevPick10Ms =
+              cachedSeries && cachedSeries.activeMapId === activeMapId
+                ? cachedSeries.pick10ObservedAtMs
+                : null;
+            const pick10ObservedAtMs =
+              pickedHeroCount === 10
+                ? prevPick10Ms ?? (gameTime > 300 ? nowMs - 6 * 60 * 1000 : nowMs)
+                : null;
+            const inDraftOrPost5m =
+              pickedHeroCount < 10 ||
+              (pick10ObservedAtMs !== null &&
+                nowMs - pick10ObservedAtMs <= 5 * 60 * 1000 &&
+                gameTime <= 330);
 
             hawkSeriesDetailCache.set(seriesCacheKey, {
               row,
               fetchedAt: nowMs,
               signature,
-              isMidGamePast5m: pickedHeroCount === 10 && gameTime > 360,
+              activeMapId,
+              pick10ObservedAtMs,
+              inDraftOrPost5m,
             });
 
             return row;
-          } catch {
-            return null;
+          } catch (err) {
+            if (isTimeoutFetchError(err) && !sawBackoffError) {
+              sawBackoffError = true;
+              triggerHawkBackoff(`detail_timeout:${seriesCacheKey}`);
+            }
+            return cachedSeries?.row ?? null;
           }
         })
       );
 
         const cleaned = detailResults.filter((x): x is NonNullable<typeof x> => x !== null);
+        if (!sawBackoffError) {
+          resetHawkBackoffIfNeeded();
+        }
+        lastGoodHawkRows = cleaned;
+        lastGoodHawkRowsAt = Date.now();
         // Keep 8-second cache for UI reads; worker scans pass bypassCache=true
         setCached(cacheKey, cleaned, 8 * 1000);
         return cleaned;
-      } catch {
-        return [];
+      } catch (err) {
+        if (isTimeoutFetchError(err)) {
+          triggerHawkBackoff('fetch_timeout');
+        }
+        return Date.now() - lastGoodHawkRowsAt < 5 * 60 * 1000 ? lastGoodHawkRows : [];
       }
     };
 
@@ -1941,7 +2057,10 @@ async function startServer() {
     }
   };
 
-  const getMergedLiveMatches = async (forceRefresh: boolean): Promise<LiveOpenDotaMatch[]> => {
+  const getMergedLiveMatches = async (
+    forceRefresh: boolean,
+    isPrioritySeries?: (team1Name: string, team2Name: string) => boolean
+  ): Promise<LiveOpenDotaMatch[]> => {
     // Build fast team-name -> OpenDota team_id lookup from disk/seed cache (0 OpenDota calls)
     const diskBootstrap = await readBootstrapDiskCache();
     const cachedTeams =
@@ -1961,8 +2080,8 @@ async function startServer() {
       if (tag && !teamNameToId.has(tag.toLowerCase())) teamNameToId.set(tag.toLowerCase(), id);
     }
 
-    // Primary 15s live draft feed: Hawk.live (0 OpenDota quota cost!)
-    const hawkMatches = await fetchHawkLiveMatches(forceRefresh, teamNameToId);
+    // Primary live draft feed: Hawk.live (0 OpenDota quota cost!)
+    const hawkMatches = await fetchHawkLiveMatches(forceRefresh, teamNameToId, isPrioritySeries);
     const quota = getOpenDotaQuotaStatus();
     // Only poll OpenDota /live as a secondary fallback when Hawk has 0 live games AND quota is healthy
     const allowOpenDotaPoll =
@@ -2171,7 +2290,7 @@ async function startServer() {
   app.get('/api/version', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      version: 'v2.7.0',
+      version: 'v2.7.1',
       openDotaQuota: getOpenDotaQuotaStatus(),
       backupStatsEngine: 'Hawk.live + Seed Cache + DotaConstants',
     });

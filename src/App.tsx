@@ -40,7 +40,7 @@ const NeuralNetworkView = lazy(() =>
 
 type WorkspaceTab = 'games' | 'forward-ledger' | 'backtest' | 'neural-net';
 
-export const APP_VERSION = 'v2.7.0';
+export const APP_VERSION = 'v2.7.1';
 
 const NAV_ITEMS: Array<{
   id: WorkspaceTab;

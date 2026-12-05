@@ -474,6 +474,7 @@ export interface LiveOpenDotaMatch {
   series_score?: string;
   hawk_draft_clock?: number | null;
   ban_count?: number | null;
+  radiant_side_confirmed?: boolean;
 }
 
 export interface SelectedPolymarketOdds {
@@ -566,6 +567,8 @@ export interface PricePathSnapshot {
   map_number: number | null;
   radiant_name: string;
   dire_name: string;
+  team_for_mid: string;
+  radiant_side_confirmed?: boolean;
   polymarket_market_id: string;
   snapshot_stage: 'pre_draft' | 'pick' | 'post_pick10';
   post_pick10_sec: number | null;
@@ -629,6 +632,7 @@ export interface ShadowVariantStats {
   stdErrorUsd: number | null;
   tStat: number | null;
   avgEvPct: number | null;
+  exploratory?: boolean;
 }
 
 export interface ForwardLedgerEntry {
