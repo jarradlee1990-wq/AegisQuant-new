@@ -19,6 +19,7 @@ import {
 import { DEFAULT_HYPERPARAMS, DotaMatchNeuralNet } from '../ml/neuralNet';
 import type {
   BettingRiskSettings,
+  DraftPriceTrajectory,
   ForwardEquityPoint,
   ForwardLedgerConfig,
   ForwardLedgerEntry,
@@ -37,12 +38,36 @@ import type {
   LiveOpenDotaMatch,
   PlayerSlotAssignment,
   PolymarketEvent,
+  PricePathSnapshot,
   ProMatchRecord,
   ProTeam,
+  ShadowBetResult,
 } from '../types/dota';
+import {
+  computeShadowVariantStats,
+  evaluatePartialShadowS2,
+  evaluateShadowVariants,
+  PRICE_PATH_POST_OFFSETS_SEC,
+  PricePathLogger,
+  type PricePathMapTracker,
+  settleShadowBetsOnEntry,
+} from './shadowAndPricePath';
 
 const POLYMARKET_CLOB_URL = 'https://clob.polymarket.com';
 const TOKEN_ID_RE = /^[0-9a-zA-Z_-]{1,128}$/;
+
+function isRealOpenDotaMatchRecord(m: ProMatchRecord): boolean {
+  if (m.isSyntheticId) return false;
+  if (!Number.isFinite(m.match_id) || m.match_id <= 0) return false;
+  // Legacy synthetic Hawk.live IDs were encoded as 9_000_000_000 + hawkId (~9_000_2xx_xxx),
+  // whereas real Dota 2 OpenDota match IDs in late 2026 are > 9_050_000_000 (or < 9_000_000_000).
+  if (m.match_id >= 9_000_000_000 && m.match_id < 9_010_000_000) return false;
+  return true;
+}
+
+function isSyntheticMatchIdValue(id: number | null | undefined): boolean {
+  return typeof id === 'number' && id >= 9_000_000_000 && id < 9_010_000_000;
+}
 
 interface PersistedForwardLedger {
   version: number;
@@ -82,7 +107,7 @@ const DEFAULT_CONFIG: ForwardLedgerConfig = {
   enabled: true,
   freezeModel: true, // Freeze weights by default for clean untouched OOS forward-testing
   startingBankroll: 1000,
-  pollIntervalSec: 15,
+  pollIntervalSec: 3,
   retrainIntervalHours: 6,
   minEvPct: DEFAULT_RISK_SETTINGS.minEvPct,
   kellyMultiplier: DEFAULT_RISK_SETTINGS.kellyMultiplier,
@@ -211,7 +236,23 @@ async function fetchClobOrderbookSide(
     const body = (await res.json()) as {
       bids?: Array<{ price?: string | number; size?: string | number }>;
       asks?: Array<{ price?: string | number; size?: string | number }>;
+      last_trade_price?: string | number | null;
+      timestamp?: string | number | null;
     };
+
+    const rawLastTrade =
+      body.last_trade_price !== undefined && body.last_trade_price !== null && body.last_trade_price !== ''
+        ? Number(body.last_trade_price)
+        : NaN;
+    const lastTradePrice =
+      Number.isFinite(rawLastTrade) && rawLastTrade > 0.005 && rawLastTrade < 0.995
+        ? roundTo(rawLastTrade, 4)
+        : null;
+    const rawBookTs =
+      body.timestamp !== undefined && body.timestamp !== null && body.timestamp !== ''
+        ? Number(body.timestamp)
+        : NaN;
+    const bookTimestamp = Number.isFinite(rawBookTs) && rawBookTs > 0 ? Math.round(rawBookTs) : null;
 
     const parsedAsks: ParsedBookLevel[] = (Array.isArray(body.asks) ? body.asks : [])
       .map((a) => ({ price: Number(a.price), size: Number(a.size) }))
@@ -233,6 +274,8 @@ async function fetchClobOrderbookSide(
           askDepth1cUsd: null,
           vwapAsk: defaultAsk,
           levelsUsed: 0,
+          lastTradePrice,
+          bookTimestamp,
           source: fallbackSource,
         },
         rawAsks: [],
@@ -269,6 +312,8 @@ async function fetchClobOrderbookSide(
         vwapAsk,
         levelsUsed,
         filledFully,
+        lastTradePrice,
+        bookTimestamp,
         source: 'clob-l2',
       },
       rawAsks: parsedAsks,
@@ -285,6 +330,8 @@ async function fetchClobOrderbookSide(
         vwapAsk: defaultAsk,
         levelsUsed: 0,
         filledFully: false,
+        lastTradePrice: null,
+        bookTimestamp: null,
         source: fallbackSource,
       },
       rawAsks: [],
@@ -316,6 +363,7 @@ function escapeCsvCell(val: unknown, isUntrustedText = false): string {
 export class ForwardLedgerWorker {
   private readonly dataDir: string;
   private readonly ledgerPath: string;
+  private readonly pricePathLogger: PricePathLogger;
   private readonly deps: ForwardWorkerDeps;
 
   private config: ForwardLedgerConfig = { ...DEFAULT_CONFIG };
@@ -344,6 +392,9 @@ export class ForwardLedgerWorker {
   private scanTimer: NodeJS.Timeout | null = null;
   private settleTimer: NodeJS.Timeout | null = null;
   private retrainTimer: NodeJS.Timeout | null = null;
+  private running = false;
+  private readonly idlePollIntervalSec = 15;
+  private currentPollIntervalSec = 15;
   private scanPromise: Promise<{ capturedNow: number; activePolyDrafts: number }> | null = null;
   private settlePromise: Promise<{ settledNow: number; voidedNow: number }> | null = null;
   private trainInFlight = false;
@@ -360,6 +411,7 @@ export class ForwardLedgerWorker {
     this.deps = deps;
     this.dataDir = path.resolve(process.cwd(), 'data');
     this.ledgerPath = path.resolve(this.dataDir, 'forward-ledger.json');
+    this.pricePathLogger = new PricePathLogger(this.dataDir);
     this.runtime = {
       startedAt: Date.now(),
       lastScanAt: null,
@@ -369,6 +421,11 @@ export class ForwardLedgerWorker {
       activePolymarketDraftCount: 0,
       lastScanNote: 'Initializing 24/7 Pick-10 monitor...',
       ledgerFilePath: './data/forward-ledger.json',
+      draftPollIntervalSec: DEFAULT_CONFIG.pollIntervalSec,
+      idlePollIntervalSec: this.idlePollIntervalSec,
+      currentPollIntervalSec: this.idlePollIntervalSec,
+      pricePathCount: 0,
+      pricePathFilePath: this.pricePathLogger.getDisplayPath(),
     };
   }
 
@@ -399,7 +456,9 @@ export class ForwardLedgerWorker {
                 : DEFAULT_CONFIG.startingBankroll,
             pollIntervalSec:
               typeof parsed.config.pollIntervalSec === 'number' && Number.isFinite(parsed.config.pollIntervalSec)
-                ? clampNumber(Math.round(parsed.config.pollIntervalSec), 10, 120)
+                ? parsed.config.pollIntervalSec === 15
+                  ? DEFAULT_CONFIG.pollIntervalSec
+                  : clampNumber(Math.round(parsed.config.pollIntervalSec), 2, 120)
                 : DEFAULT_CONFIG.pollIntervalSec,
             retrainIntervalHours:
               typeof parsed.config.retrainIntervalHours === 'number' &&
@@ -433,6 +492,8 @@ export class ForwardLedgerWorker {
       }
     } finally {
       this.loadedFromDisk = true;
+      await this.pricePathLogger.initCount();
+      this.runtime.pricePathCount = this.pricePathLogger.getSnapshotCount();
     }
   }
 
@@ -509,33 +570,56 @@ export class ForwardLedgerWorker {
         entry.pnlUsd = 0;
       }
       entry.bankrollAfter = roundTo(bankroll, 2);
+      // Settle frozen shadow variants (S1..S4 & partial S2) alongside real bets without ever touching bankrollAfter
+      settleShadowBetsOnEntry(entry);
     }
 
     this.entries = sorted;
   }
 
+  private scheduleNextScan(delaySec?: number): void {
+    if (!this.running) return;
+    if (this.scanTimer) {
+      clearTimeout(this.scanTimer);
+      this.scanTimer = null;
+    }
+    const sec = delaySec ?? this.currentPollIntervalSec;
+    this.runtime.currentPollIntervalSec = sec;
+    this.runtime.draftPollIntervalSec = clampNumber(this.config.pollIntervalSec, 2, 10);
+    this.runtime.idlePollIntervalSec = this.idlePollIntervalSec;
+    this.scanTimer = setTimeout(() => {
+      this.scanTimer = null;
+      const run = async () => {
+        if (this.config.enabled && this.modelState.ready) {
+          await this.scanLiveDraftsOnce();
+        }
+      };
+      void run().finally(() => {
+        this.scheduleNextScan();
+      });
+    }, sec * 1000);
+    this.scanTimer.unref?.();
+  }
+
   public async start(): Promise<void> {
     await this.loadFromDisk();
+    this.running = true;
 
     // Non-blocking boot: train frozen model 2s after HTTP listen so startup is instant
     setTimeout(() => {
       void this.retrainModel(false, false).then(() => {
         if (this.config.enabled) {
-          void this.scanLiveDraftsOnce();
+          void this.scanLiveDraftsOnce().finally(() => {
+            this.scheduleNextScan();
+          });
+        } else {
+          this.scheduleNextScan();
         }
         void this.settlePendingEntriesOnce();
       });
     }, 2000);
 
-    // 15-second headless Pick-10 draft scanner
-    this.scanTimer = setInterval(() => {
-      if (this.config.enabled && this.modelState.ready) {
-        void this.scanLiveDraftsOnce();
-      }
-    }, this.config.pollIntervalSec * 1000);
-    this.scanTimer.unref?.();
-
-    // 4-minute auto-settler for pending forward-test entries
+    // 4-minute auto-settler for pending forward-test entries (settles both real and shadow columns)
     this.settleTimer = setInterval(() => {
       void this.settlePendingEntriesOnce();
     }, 4 * 60 * 1000);
@@ -554,7 +638,8 @@ export class ForwardLedgerWorker {
   }
 
   public stop(): void {
-    if (this.scanTimer) clearInterval(this.scanTimer);
+    this.running = false;
+    if (this.scanTimer) clearTimeout(this.scanTimer);
     if (this.settleTimer) clearInterval(this.settleTimer);
     if (this.retrainTimer) clearInterval(this.retrainTimer);
     this.scanTimer = null;
@@ -605,7 +690,7 @@ export class ForwardLedgerWorker {
         modelVersionTag: `p${patchSlug}-n${matches.length}-${dateStamp}`,
         lastError: null,
       };
-      this.runtime.lastScanNote = `Model ready (${this.modelState.modelVersionTag}) · scanning live drafts every ${this.config.pollIntervalSec}s`;
+      this.runtime.lastScanNote = `Model ready (${this.modelState.modelVersionTag}) · adaptive ${clampNumber(this.config.pollIntervalSec, 2, 10)}s draft / ${this.idlePollIntervalSec}s idle poll`;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Headless model training failed';
       this.modelState.lastError = msg;
@@ -719,11 +804,257 @@ export class ForwardLedgerWorker {
       let skippedInProgress = 0;
       let alreadyCaptured = 0;
 
+      // Prune completed or stale price-path trackers
+      this.pricePathLogger.pruneStaleTrackers(nowMs);
+
+      const buildPricePathSnapshot = (params: {
+        tsMs: number;
+        matchKey: string;
+        mapNumber: number | null;
+        radiantName: string;
+        direName: string;
+        marketId: string;
+        stage: PricePathSnapshot['snapshot_stage'];
+        postPick10Sec: number | null;
+        radHeroes: number[];
+        direHeroes: number[];
+        hawkDraftClock: number | null;
+        banCount: number | null;
+        radBook: ForwardOrderbookSideSnapshot;
+        direBook: ForwardOrderbookSideSnapshot;
+        midRad: number;
+        residualLogitAtPick10: number | null;
+      }): PricePathSnapshot => {
+        const lastTradePrice =
+          params.radBook.lastTradePrice !== null && params.radBook.lastTradePrice !== undefined
+            ? params.radBook.lastTradePrice
+            : params.direBook.lastTradePrice !== null && params.direBook.lastTradePrice !== undefined
+            ? roundTo(1 - params.direBook.lastTradePrice, 4)
+            : null;
+        const lastTradeTs =
+          params.radBook.lastTradePrice !== null && params.radBook.lastTradePrice !== undefined
+            ? params.radBook.bookTimestamp ?? null
+            : params.direBook.lastTradePrice !== null && params.direBook.lastTradePrice !== undefined
+            ? params.direBook.bookTimestamp ?? null
+            : null;
+
+        return {
+          ts_iso: new Date(params.tsMs).toISOString(),
+          match_key: params.matchKey,
+          map_number: params.mapNumber,
+          radiant_name: params.radiantName,
+          dire_name: params.direName,
+          polymarket_market_id: params.marketId,
+          snapshot_stage: params.stage,
+          post_pick10_sec: params.postPick10Sec,
+          picked_count: params.radHeroes.length + params.direHeroes.length,
+          ban_count: params.banCount,
+          rad_heroes: params.radHeroes.slice(0, 5),
+          dire_heroes: params.direHeroes.slice(0, 5),
+          hawk_draft_clock: params.hawkDraftClock,
+          pm_seen_at: null,
+          rad_bid: params.radBook.bestBid,
+          rad_ask: params.radBook.bestAsk,
+          dire_bid: params.direBook.bestBid,
+          dire_ask: params.direBook.bestAsk,
+          mid_rad: roundTo(params.midRad, 4),
+          rad_depth_1c_usd: params.radBook.askDepth1cUsd,
+          dire_depth_1c_usd: params.direBook.askDepth1cUsd,
+          last_trade_price: lastTradePrice,
+          last_trade_ts: lastTradeTs,
+          residual_logit_at_pick10: params.residualLogitAtPick10,
+        };
+      };
+
+      let anyMatchedInDraft = false;
+
       for (const { live, matched } of matchedDrafts) {
         const radPlayers = live.players.filter((p) => p.team === 0);
         const direPlayers = live.players.filter((p) => p.team === 1);
         const radHeroes = radPlayers.map((p) => p.hero_id).filter((h) => h > 0);
         const direHeroes = direPlayers.map((p) => p.hero_id).filter((h) => h > 0);
+        const pickedCount = radHeroes.length + direHeroes.length;
+        const trajKey = `${live.match_id}:${matched.market.id}`;
+
+        const { event, market, swapped } = matched;
+        const mMidRad = clampNumber(swapped ? market.prices[1] : market.prices[0], 0.01, 0.99);
+        const mMidDire = clampNumber(swapped ? market.prices[0] : market.prices[1], 0.01, 0.99);
+        const rTok = market.clobTokenIds ? (swapped ? market.clobTokenIds[1] : market.clobTokenIds[0]) : null;
+        const dTok = market.clobTokenIds ? (swapped ? market.clobTokenIds[0] : market.clobTokenIds[1]) : null;
+        const rGBid = !swapped ? market.bestBid : market.bestAsk !== null ? roundTo(1 - market.bestAsk, 4) : null;
+        const rGAsk = !swapped ? market.bestAsk : market.bestBid !== null ? roundTo(1 - market.bestBid, 4) : null;
+        const dGBid = swapped ? market.bestBid : market.bestAsk !== null ? roundTo(1 - market.bestAsk, 4) : null;
+        const dGAsk = swapped ? market.bestAsk : market.bestBid !== null ? roundTo(1 - market.bestBid, 4) : null;
+        const hawkDraftClock =
+          typeof live.hawk_draft_clock === 'number' && Number.isFinite(live.hawk_draft_clock)
+            ? live.hawk_draft_clock
+            : live.game_time > 0
+            ? live.game_time
+            : null;
+        const banCount =
+          typeof live.ban_count === 'number' && Number.isFinite(live.ban_count)
+            ? live.ban_count
+            : null;
+
+        let tracker: PricePathMapTracker | undefined = this.pricePathLogger.trackers.get(trajKey);
+        if (!tracker) {
+          tracker = {
+            key: trajKey,
+            matchKey: live.match_id,
+            marketId: market.id,
+            mapNumber: live.map_number ?? null,
+            radiantName: live.radiant_name,
+            direName: live.dire_name,
+            radTokenId: rTok,
+            direTokenId: dTok,
+            fallbackMidRad: mMidRad,
+            radGammaBid: rGBid,
+            radGammaAsk: rGAsk,
+            direGammaBid: dGBid,
+            direGammaAsk: dGAsk,
+            updatedAt: nowMs,
+            preDraftLogged: false,
+            lastPickedCount: 0,
+            lastRadHeroes: radHeroes.slice(0, 5),
+            lastDireHeroes: direHeroes.slice(0, 5),
+            lastHawkDraftClock: hawkDraftClock,
+            lastBanCount: banCount,
+            pick10AtMs: null,
+            residualLogitAtPick10: null,
+            firedPostOffsets: new Set<number>(),
+            milestones: {},
+            partialS2: { pick8: null, pick9: null },
+          };
+          this.pricePathLogger.trackers.set(trajKey, tracker);
+        } else {
+          tracker.updatedAt = nowMs;
+          tracker.radTokenId = rTok ?? tracker.radTokenId;
+          tracker.direTokenId = dTok ?? tracker.direTokenId;
+          tracker.fallbackMidRad = mMidRad;
+          tracker.radGammaBid = rGBid;
+          tracker.radGammaAsk = rGAsk;
+          tracker.direGammaBid = dGBid;
+          tracker.direGammaAsk = dGAsk;
+          tracker.lastRadHeroes = radHeroes.slice(0, 5);
+          tracker.lastDireHeroes = direHeroes.slice(0, 5);
+          tracker.lastHawkDraftClock = hawkDraftClock;
+          tracker.lastBanCount = banCount;
+        }
+
+        if (pickedCount < 10) {
+          anyMatchedInDraft = true;
+        }
+
+        // Part A: Price-path logging BEFORE skippedIncomplete continue
+        // 1) Pre-draft baseline once when picked_count === 0
+        // 2) Every time picked_count increases during picks 1..9
+        if (pickedCount < 10 && live.game_time <= 120) {
+          const shouldLogPreDraft = pickedCount === 0 && !tracker.preDraftLogged;
+          const shouldLogPickChange = pickedCount >= 1 && pickedCount > tracker.lastPickedCount;
+
+          if ((shouldLogPreDraft || shouldLogPickChange) && mMidRad > 0.04 && mMidRad < 0.96) {
+            const [rBookM, dBookM] = await Promise.all([
+              fetchClobOrderbookSide(rTok, 50, mMidRad, rGBid, rGAsk),
+              fetchClobOrderbookSide(dTok, 50, mMidDire, dGBid, dGAsk),
+            ]);
+            const cleanMid = computeCleanL2MidpointRad(rBookM.snapshot, dBookM.snapshot, mMidRad);
+
+            await this.pricePathLogger.appendSnapshot(
+              buildPricePathSnapshot({
+                tsMs: nowMs,
+                matchKey: live.match_id,
+                mapNumber: live.map_number ?? null,
+                radiantName: live.radiant_name,
+                direName: live.dire_name,
+                marketId: market.id,
+                stage: shouldLogPreDraft ? 'pre_draft' : 'pick',
+                postPick10Sec: null,
+                radHeroes,
+                direHeroes,
+                hawkDraftClock,
+                banCount,
+                radBook: rBookM.snapshot,
+                direBook: dBookM.snapshot,
+                midRad: cleanMid,
+                residualLogitAtPick10: null,
+              })
+            );
+
+            if (shouldLogPreDraft) {
+              tracker.preDraftLogged = true;
+            } else {
+              tracker.lastPickedCount = pickedCount;
+            }
+
+            // Record Pick 7 / 8 / 9 midpoint milestones for ledger summary
+            if (pickedCount === 7 || pickedCount === 8 || pickedCount === 9) {
+              tracker.milestones[pickedCount] = { midRad: cleanMid, at: nowMs };
+            }
+
+            // Optional Part B enhancement: run frozen S2 at Pick 8 and Pick 9 using partial hero sets
+            if (pickedCount === 8 || pickedCount === 9) {
+              try {
+                const resolvedRadIdPartial =
+                  live.radiant_team_id || matchProTeamByName(live.radiant_name, this.teams)?.team_id || null;
+                const resolvedDireIdPartial =
+                  live.dire_team_id || matchProTeamByName(live.dire_name, this.teams)?.team_id || null;
+                const rSlotsP: PlayerSlotAssignment[] = radPlayers.slice(0, 5).map((p, i) => ({
+                  accountId: p.account_id,
+                  playerName: p.name || `Radiant ${i + 1}`,
+                  heroId: p.hero_id > 0 ? p.hero_id : null,
+                }));
+                const dSlotsP: PlayerSlotAssignment[] = direPlayers.slice(0, 5).map((p, i) => ({
+                  accountId: p.account_id,
+                  playerName: p.name || `Dire ${i + 1}`,
+                  heroId: p.hero_id > 0 ? p.hero_id : null,
+                }));
+                const partialFeat = buildLiveMatchFeatures(
+                  {
+                    radiantTeamId: resolvedRadIdPartial,
+                    direTeamId: resolvedDireIdPartial,
+                    radiantProfile: null,
+                    direProfile: null,
+                    headToHead: null,
+                    radiantSlots: rSlotsP,
+                    direSlots: dSlotsP,
+                    livePlayerPerf: {},
+                    liveHeroMatchups: {},
+                  },
+                  this.kb
+                );
+                const partialPred = this.neuralNet.predictDetail(partialFeat.featureVector);
+                if (Number.isFinite(partialPred.draftResidualLogit)) {
+                  const pFeeRate =
+                    typeof market.takerFeeRate === 'number' && Number.isFinite(market.takerFeeRate)
+                      ? market.takerFeeRate
+                      : DEFAULT_RISK_SETTINGS.takerFeeRate ?? 0.05;
+                  const pFeeExp =
+                    typeof market.feeExponent === 'number' && Number.isFinite(market.feeExponent)
+                      ? market.feeExponent
+                      : DEFAULT_RISK_SETTINGS.feeExponent ?? 1;
+                  const partialShadowRes = evaluatePartialShadowS2({
+                    l2MidRad: cleanMid,
+                    draftResidualLogit: partialPred.draftResidualLogit,
+                    liveBeta: this.modelState.learnedBeta,
+                    radBook: rBookM.snapshot,
+                    direBook: dBookM.snapshot,
+                    radRawAsks: rBookM.rawAsks,
+                    direRawAsks: dBookM.rawAsks,
+                    takerFeeRate: pFeeRate,
+                    feeExponent: pFeeExp,
+                  });
+                  if (pickedCount === 8) tracker.partialS2.pick8 = partialShadowRes;
+                  else tracker.partialS2.pick9 = partialShadowRes;
+                }
+              } catch {
+                // Partial hero scoring failed safely — leave null
+              }
+            }
+          }
+
+          skippedIncomplete++;
+          continue;
+        }
 
         if (radHeroes.length < 5 || direHeroes.length < 5) {
           skippedIncomplete++;
@@ -743,7 +1074,6 @@ export class ForwardLedgerWorker {
           continue;
         }
 
-        const { event, market, swapped } = matched;
         const marketMidRad = clampNumber(swapped ? market.prices[1] : market.prices[0], 0.01, 0.99);
         const marketMidDire = clampNumber(swapped ? market.prices[0] : market.prices[1], 0.01, 0.99);
 
@@ -946,6 +1276,68 @@ export class ForwardLedgerWorker {
           ? `od:${live.match_id}`
           : `${sortedTeamPair}:m${live.map_number || 0}:${bucket8h}`;
 
+        const pick7 = tracker.milestones[7] ?? null;
+        const pick8 = tracker.milestones[8] ?? null;
+        const pick9 = tracker.milestones[9] ?? null;
+        const draftPriceTrajectory: DraftPriceTrajectory = {
+          pick7MidRad: pick7 ? roundTo(pick7.midRad, 4) : null,
+          pick7At: pick7 ? pick7.at : null,
+          pick8MidRad: pick8 ? roundTo(pick8.midRad, 4) : null,
+          pick8At: pick8 ? pick8.at : null,
+          pick9MidRad: pick9 ? roundTo(pick9.midRad, 4) : null,
+          pick9At: pick9 ? pick9.at : null,
+          pick10MidRad: roundTo(l2MidRad, 4),
+          pick10At: nowMs,
+          drift7to10Cents: pick7 ? roundTo((l2MidRad - pick7.midRad) * 100, 2) : null,
+          drift8to10Cents: pick8 ? roundTo((l2MidRad - pick8.midRad) * 100, 2) : null,
+          drift9to10Cents: pick9 ? roundTo((l2MidRad - pick9.midRad) * 100, 2) : null,
+          draftSeconds7to10: pick7 ? Math.max(0, Math.round((nowMs - pick7.at) / 1000)) : null,
+        };
+
+        // Part B: Evaluate frozen shadow-bet variants (S1..S4) at $10 flat notional (never touches bankroll or live rules)
+        const shadowBets = evaluateShadowVariants({
+          l2MidRad,
+          draftResidualLogit: predDetail.draftResidualLogit,
+          liveBeta: finalEval.appliedDraftBeta ?? this.modelState.learnedBeta,
+          radBook: radBookRes.snapshot,
+          direBook: direBookRes.snapshot,
+          radRawAsks: radBookRes.rawAsks,
+          direRawAsks: direBookRes.rawAsks,
+          takerFeeRate,
+          feeExponent,
+        });
+        const shadowPartialS2 =
+          tracker.partialS2.pick8 || tracker.partialS2.pick9
+            ? { pick8: tracker.partialS2.pick8, pick9: tracker.partialS2.pick9 }
+            : null;
+
+        // Part A: Log Pick-10 (+0s) snapshot with residual_logit_at_pick10 filled & arm post-pick-10 offsets (+30,+60,+120,+300s)
+        const residualAtPick10 = roundTo(predDetail.draftResidualLogit, 4);
+        await this.pricePathLogger.appendSnapshot(
+          buildPricePathSnapshot({
+            tsMs: nowMs,
+            matchKey: live.match_id,
+            mapNumber: live.map_number ?? null,
+            radiantName: live.radiant_name,
+            direName: live.dire_name,
+            marketId: market.id,
+            stage: 'post_pick10',
+            postPick10Sec: 0,
+            radHeroes,
+            direHeroes,
+            hawkDraftClock,
+            banCount,
+            radBook: radBookRes.snapshot,
+            direBook: direBookRes.snapshot,
+            midRad: l2MidRad,
+            residualLogitAtPick10: residualAtPick10,
+          })
+        );
+        tracker.lastPickedCount = 10;
+        tracker.pick10AtMs = nowMs;
+        tracker.residualLogitAtPick10 = residualAtPick10;
+        tracker.firedPostOffsets.add(0);
+
         const entry: ForwardLedgerEntry = {
           id: `fwd_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
           stableKey,
@@ -970,6 +1362,7 @@ export class ForwardLedgerWorker {
           marketMidDire: roundTo(marketMidDire, 4),
           l2MidRad,
           l2MidDire,
+          draftPriceTrajectory,
           radiantBook: finalRadBook,
           direBook: finalDireBook,
           takerFeeRate,
@@ -990,7 +1383,7 @@ export class ForwardLedgerWorker {
           appliedDraftBeta: finalEval.appliedDraftBeta ?? this.modelState.learnedBeta,
           rawModelRadProb: roundTo(predDetail.radiantProb, 4),
           anchoredRadProb: roundTo(finalEval.radiant.modelProb, 4),
-          draftResidualLogit: roundTo(predDetail.draftResidualLogit, 4),
+          draftResidualLogit: residualAtPick10,
           logisticProb: roundTo(predDetail.logisticProb, 4),
           gbdtProb: roundTo(predDetail.gbdtProb, 4),
           neuralProb: roundTo(predDetail.neuralProb, 4),
@@ -1018,11 +1411,82 @@ export class ForwardLedgerWorker {
           pnlUsd: 0,
           bankrollBefore: currentBankroll,
           bankrollAfter: currentBankroll,
+          shadowBets,
+          shadowPartialS2,
         };
 
         this.entries.push(entry);
         capturedNow++;
       }
+
+      // Part A: Advance post-pick-10 wall-clock price-path milestones (+30, +60, +120, +300s), then stop
+      const postNowMs = Date.now();
+      for (const tracker of this.pricePathLogger.trackers.values()) {
+        if (tracker.pick10AtMs === null) continue;
+        const elapsedSec = (postNowMs - tracker.pick10AtMs) / 1000;
+        const dueOffsets = PRICE_PATH_POST_OFFSETS_SEC.filter(
+          (sec) => sec > 0 && !tracker.firedPostOffsets.has(sec) && elapsedSec >= sec
+        );
+        if (dueOffsets.length === 0) continue;
+
+        const [rPost, dPost] = await Promise.all([
+          fetchClobOrderbookSide(
+            tracker.radTokenId,
+            50,
+            tracker.fallbackMidRad,
+            tracker.radGammaBid,
+            tracker.radGammaAsk
+          ),
+          fetchClobOrderbookSide(
+            tracker.direTokenId,
+            50,
+            1 - tracker.fallbackMidRad,
+            tracker.direGammaBid,
+            tracker.direGammaAsk
+          ),
+        ]);
+        const postMidRad = computeCleanL2MidpointRad(
+          rPost.snapshot,
+          dPost.snapshot,
+          tracker.fallbackMidRad
+        );
+        for (const offsetSec of dueOffsets) {
+          await this.pricePathLogger.appendSnapshot(
+            buildPricePathSnapshot({
+              tsMs: postNowMs,
+              matchKey: tracker.matchKey,
+              mapNumber: tracker.mapNumber,
+              radiantName: tracker.radiantName,
+              direName: tracker.direName,
+              marketId: tracker.marketId,
+              stage: 'post_pick10',
+              postPick10Sec: offsetSec,
+              radHeroes: tracker.lastRadHeroes,
+              direHeroes: tracker.lastDireHeroes,
+              hawkDraftClock: tracker.lastHawkDraftClock,
+              banCount: tracker.lastBanCount,
+              radBook: rPost.snapshot,
+              direBook: dPost.snapshot,
+              midRad: postMidRad,
+              residualLogitAtPick10: tracker.residualLogitAtPick10,
+            })
+          );
+          tracker.firedPostOffsets.add(offsetSec);
+        }
+      }
+
+      // Prune any trackers that just finished +300s
+      this.pricePathLogger.pruneStaleTrackers(postNowMs);
+      this.runtime.pricePathCount = this.pricePathLogger.getSnapshotCount();
+
+      // Adaptive polling: 2-3s while any matched map is in draft or post-pick-10 logging window, 15s idle
+      const anyPostPick10Active = this.pricePathLogger.hasActivePostPick10Trackers(postNowMs);
+      const fastPollSec = clampNumber(this.config.pollIntervalSec, 2, 10);
+      this.currentPollIntervalSec =
+        anyMatchedInDraft || anyPostPick10Active ? fastPollSec : this.idlePollIntervalSec;
+      this.runtime.currentPollIntervalSec = this.currentPollIntervalSec;
+      this.runtime.draftPollIntervalSec = fastPollSec;
+      this.runtime.idlePollIntervalSec = this.idlePollIntervalSec;
 
       if (capturedNow > 0) {
         this.recomputeBankrollLedger();
@@ -1039,6 +1503,7 @@ export class ForwardLedgerWorker {
         if (skippedIncomplete > 0) parts.push(`${skippedIncomplete} still drafting`);
         if (skippedInProgress > 0) parts.push(`${skippedInProgress} past 2m cutoff`);
       }
+      parts.push(`next scan ${this.currentPollIntervalSec}s`);
       this.runtime.lastScanNote = parts.join(' · ');
 
       return { capturedNow, activePolyDrafts: matchedDrafts.length };
@@ -1062,24 +1527,29 @@ export class ForwardLedgerWorker {
 
     const nowMs = Date.now();
     const pendingEntries = this.entries.filter((e) => e.status === 'pending');
+    // Recently settled rows still missing a real OpenDota match ID (or holding legacy synthetic 9000+ Hawk IDs)
+    const needsRealMatchIdBackfill = this.entries.filter(
+      (e) =>
+        e.status === 'settled' &&
+        nowMs - e.capturedAt <= 24 * 3600 * 1000 &&
+        (e.settledMatchId === null || isSyntheticMatchIdValue(e.settledMatchId))
+    );
     this.runtime.lastSettleAt = nowMs;
 
-    if (pendingEntries.length === 0) {
-      return { settledNow: 0, voidedNow: 0 };
-    }
-
-    // Wait at least 8 minutes after capture before querying OpenDota for completion
+    // Wait at least 8 minutes after capture before querying resolution
     const eligible = pendingEntries.filter((e) => nowMs - e.capturedAt >= 8 * 60 * 1000);
-    if (eligible.length === 0) {
+    if (eligible.length === 0 && needsRealMatchIdBackfill.length === 0) {
       return { settledNow: 0, voidedNow: 0 };
     }
 
     let settledNow = 0;
     let voidedNow = 0;
+    let backfilledIds = 0;
 
     try {
       // 1. PRIMARY: Settle directly off Polymarket's exact market contract resolution (0 OpenDota API calls!)
       const remainingAfterPoly: ForwardLedgerEntry[] = [];
+      const newlySettledByPoly: ForwardLedgerEntry[] = [];
       for (const entry of eligible) {
         const pmRes = await this.deps
           .fetchPolymarketMarketResolution(entry.polymarketMarketId)
@@ -1098,18 +1568,21 @@ export class ForwardLedgerWorker {
           entry.settledMatchId = null;
           entry.settlementMethod = 'polymarket-resolution';
           settledNow++;
+          newlySettledByPoly.push(entry);
         } else {
           remainingAfterPoly.push(entry);
         }
       }
 
-      // 2. FALLBACK ONLY: Query OpenDota ONLY for entries still unresolved >75m after capture (and if quota allows)
+      // 2. Fetch recent OpenDota pro matches once (5m cached) if we need fallback settlement (>75m)
+      //    OR real OpenDota settled_match_id backfill for recently settled rows.
       const fallbackEligible = remainingAfterPoly.filter(
         (e) => nowMs - e.capturedAt >= 75 * 60 * 1000
       );
+      const backfillTargets = [...newlySettledByPoly, ...needsRealMatchIdBackfill];
       const quota = this.deps.getOpenDotaQuotaStatus();
       const canUseOpenDota =
-        fallbackEligible.length > 0 &&
+        (fallbackEligible.length > 0 || backfillTargets.length > 0) &&
         !quota.rateLimited &&
         (quota.remainingDay === null || quota.remainingDay > 20);
 
@@ -1117,29 +1590,101 @@ export class ForwardLedgerWorker {
       const byMatchId = new Map<number, ProMatchRecord>();
       if (canUseOpenDota) {
         recentMatches = await this.deps
-          .fetchRecentProMatches(100, false)
+          .fetchRecentProMatches(120, false)
           .catch(() => [] as ProMatchRecord[]);
         for (const m of recentMatches) {
-          byMatchId.set(m.match_id, m);
+          if (isRealOpenDotaMatchRecord(m)) {
+            byMatchId.set(m.match_id, m);
+          }
+        }
+      }
+
+      const findBestHeroTeamMatch = (
+        entry: ForwardLedgerEntry,
+        requireRealOpenDotaId: boolean
+      ): { match: ProMatchRecord; swapped: boolean; score: number } | null => {
+        const captureSec = Math.floor(entry.capturedAt / 1000);
+        let bestCandidate: { match: ProMatchRecord; swapped: boolean; score: number; isReal: boolean } | null =
+          null;
+
+        for (const m of recentMatches) {
+          const isReal = isRealOpenDotaMatchRecord(m);
+          if (requireRealOpenDotaId && !isReal) continue;
+
+          const dt = m.start_time - captureSec;
+          if (dt < -45 * 60 || dt > 5 * 3600) continue;
+
+          const directTeams =
+            teamNamesMatch(entry.radiantName, m.radiant_name) &&
+            teamNamesMatch(entry.direName, m.dire_name);
+          const swappedTeams =
+            teamNamesMatch(entry.radiantName, m.dire_name) &&
+            teamNamesMatch(entry.direName, m.radiant_name);
+          if (!directTeams && !swappedTeams) continue;
+
+          const directHeroMatch =
+            heroOverlapCount(entry.radiantHeroes, m.radiant_heroes) +
+            heroOverlapCount(entry.direHeroes, m.dire_heroes);
+          const swappedHeroMatch =
+            heroOverlapCount(entry.radiantHeroes, m.dire_heroes) +
+            heroOverlapCount(entry.direHeroes, m.radiant_heroes);
+
+          const isSwapped = swappedHeroMatch > directHeroMatch;
+          const heroScore = Math.max(directHeroMatch, swappedHeroMatch);
+
+          if (heroScore >= 7) {
+            // Strictly prefer real OpenDota match IDs over synthetic Hawk fallback records
+            const betterThanCurrent =
+              !bestCandidate ||
+              (isReal && !bestCandidate.isReal) ||
+              (isReal === bestCandidate.isReal && heroScore > bestCandidate.score);
+            if (betterThanCurrent) {
+              bestCandidate = { match: m, swapped: isSwapped, score: heroScore, isReal };
+            }
+          }
+        }
+        return bestCandidate;
+      };
+
+      // Backfill real OpenDota settled_match_id onto Polymarket-settled & legacy-placeholder rows
+      if (recentMatches.length > 0 && backfillTargets.length > 0) {
+        const seenIds = new Set<string>();
+        for (const entry of backfillTargets) {
+          if (seenIds.has(entry.id)) continue;
+          seenIds.add(entry.id);
+          // Clear any legacy synthetic 9000+ Hawk placeholder ID if present
+          if (isSyntheticMatchIdValue(entry.settledMatchId)) {
+            entry.settledMatchId = null;
+            backfilledIds++;
+          }
+          const realHit = findBestHeroTeamMatch(entry, true);
+          if (realHit && isRealOpenDotaMatchRecord(realHit.match)) {
+            entry.settledMatchId = realHit.match.match_id;
+            backfilledIds++;
+          }
         }
       }
 
       for (const entry of remainingAfterPoly) {
-        let resolved: { radiantWin: boolean; matchId: number; method: 'match-id' | 'hero-team-match' } | null = null;
+        let resolved: {
+          radiantWin: boolean;
+          matchId: number | null;
+          method: 'match-id' | 'hero-team-match';
+        } | null = null;
 
         if (canUseOpenDota && nowMs - entry.capturedAt >= 75 * 60 * 1000) {
           if (/^\d{6,}$/.test(entry.matchId)) {
             const numId = Number(entry.matchId);
             const directHit = byMatchId.get(numId);
-            if (directHit) {
+            if (directHit && isRealOpenDotaMatchRecord(directHit)) {
               resolved = {
                 radiantWin: directHit.radiant_win,
                 matchId: directHit.match_id,
                 method: 'match-id',
               };
-            } else {
+            } else if (!isSyntheticMatchIdValue(numId)) {
               const fetched = await this.deps.fetchMatchById(numId).catch(() => null);
-              if (fetched && fetched.duration > 300) {
+              if (fetched && fetched.duration > 300 && isRealOpenDotaMatchRecord(fetched)) {
                 resolved = {
                   radiantWin: fetched.radiant_win,
                   matchId: fetched.match_id,
@@ -1150,44 +1695,16 @@ export class ForwardLedgerWorker {
           }
 
           if (!resolved && recentMatches.length > 0) {
-            const captureSec = Math.floor(entry.capturedAt / 1000);
-            let bestCandidate: { match: ProMatchRecord; swapped: boolean; score: number } | null = null;
-
-            for (const m of recentMatches) {
-              const dt = m.start_time - captureSec;
-              if (dt < -45 * 60 || dt > 5 * 3600) continue;
-
-              const directTeams =
-                teamNamesMatch(entry.radiantName, m.radiant_name) &&
-                teamNamesMatch(entry.direName, m.dire_name);
-              const swappedTeams =
-                teamNamesMatch(entry.radiantName, m.dire_name) &&
-                teamNamesMatch(entry.direName, m.radiant_name);
-              if (!directTeams && !swappedTeams) continue;
-
-              const directHeroMatch =
-                heroOverlapCount(entry.radiantHeroes, m.radiant_heroes) +
-                heroOverlapCount(entry.direHeroes, m.dire_heroes);
-              const swappedHeroMatch =
-                heroOverlapCount(entry.radiantHeroes, m.dire_heroes) +
-                heroOverlapCount(entry.direHeroes, m.radiant_heroes);
-
-              const isSwapped = swappedHeroMatch > directHeroMatch;
-              const heroScore = Math.max(directHeroMatch, swappedHeroMatch);
-
-              if (heroScore >= 7) {
-                if (!bestCandidate || heroScore > bestCandidate.score) {
-                  bestCandidate = { match: m, swapped: isSwapped, score: heroScore };
-                }
-              }
-            }
-
+            const bestCandidate = findBestHeroTeamMatch(entry, false);
             if (bestCandidate) {
               resolved = {
                 radiantWin: bestCandidate.swapped
                   ? !bestCandidate.match.radiant_win
                   : bestCandidate.match.radiant_win,
-                matchId: bestCandidate.match.match_id,
+                // NEVER write synthetic 9000+ Hawk.live placeholder into settledMatchId
+                matchId: isRealOpenDotaMatchRecord(bestCandidate.match)
+                  ? bestCandidate.match.match_id
+                  : null,
                 method: 'hero-team-match',
               };
             }
@@ -1209,7 +1726,7 @@ export class ForwardLedgerWorker {
         }
       }
 
-      if (settledNow > 0 || voidedNow > 0) {
+      if (settledNow > 0 || voidedNow > 0 || backfilledIds > 0) {
         this.recomputeBankrollLedger();
         this.refreshLearnedBeta();
         await this.saveToDisk();
@@ -1237,6 +1754,16 @@ export class ForwardLedgerWorker {
       if (next !== this.config.startingBankroll) {
         this.config.startingBankroll = next;
         bankrollChanged = true;
+      }
+    }
+    if (typeof patch.pollIntervalSec === 'number' && Number.isFinite(patch.pollIntervalSec)) {
+      const nextPoll = clampNumber(Math.round(patch.pollIntervalSec), 2, 120);
+      if (nextPoll !== this.config.pollIntervalSec) {
+        this.config.pollIntervalSec = nextPoll;
+        this.runtime.draftPollIntervalSec = clampNumber(nextPoll, 2, 10);
+        if (this.running) {
+          this.scheduleNextScan();
+        }
       }
     }
     if (typeof patch.minEvPct === 'number' && Number.isFinite(patch.minEvPct)) {
@@ -1412,6 +1939,9 @@ export class ForwardLedgerWorker {
     }
 
     const quota = this.deps.getOpenDotaQuotaStatus();
+    const { variants: shadowStats, partialS2: shadowPartialStats } =
+      computeShadowVariantStats(chronological);
+
     return {
       config: { ...this.config },
       modelState: { ...this.modelState },
@@ -1420,11 +1950,18 @@ export class ForwardLedgerWorker {
         openDotaRemainingDay: quota.remainingDay,
         openDotaRateLimited: quota.rateLimited,
         adminProtected: this.deps.isAdminProtected(),
+        draftPollIntervalSec: clampNumber(this.config.pollIntervalSec, 2, 10),
+        idlePollIntervalSec: this.idlePollIntervalSec,
+        currentPollIntervalSec: this.currentPollIntervalSec,
+        pricePathCount: this.pricePathLogger.getSnapshotCount(),
+        pricePathFilePath: this.pricePathLogger.getDisplayPath(),
       },
       stats,
       equityCurve,
       entries: [...chronological].reverse(), // Newest first for table display
       heroNames,
+      shadowStats,
+      shadowPartialStats,
     };
   }
 
@@ -2039,6 +2576,12 @@ export class ForwardLedgerWorker {
       'draft_residual_logit',
       'market_mid_rad',
       'l2_mid_rad',
+      'pick7_mid_rad',
+      'pick8_mid_rad',
+      'pick9_mid_rad',
+      'pick10_mid_rad',
+      'drift_7_to_10_cents',
+      'draft_sec_7_to_10',
       'rad_l2_best_bid',
       'rad_l2_best_ask',
       'rad_l2_vwap_ask',
@@ -2071,12 +2614,59 @@ export class ForwardLedgerWorker {
       'bankroll_after',
       'settled_match_id',
       'settlement_method',
+      // Part B: Frozen shadow-bet columns (S1..S4 + optional Pick 8 / Pick 9 S2)
+      'shadow_S1_side',
+      'shadow_S1_price',
+      'shadow_S1_ev_pct',
+      'shadow_S1_skip_reason',
+      'shadow_S1_won',
+      'shadow_S1_pnl_usd',
+      'shadow_S2_side',
+      'shadow_S2_price',
+      'shadow_S2_ev_pct',
+      'shadow_S2_skip_reason',
+      'shadow_S2_won',
+      'shadow_S2_pnl_usd',
+      'shadow_S3_side',
+      'shadow_S3_price',
+      'shadow_S3_ev_pct',
+      'shadow_S3_skip_reason',
+      'shadow_S3_won',
+      'shadow_S3_pnl_usd',
+      'shadow_S4_side',
+      'shadow_S4_price',
+      'shadow_S4_ev_pct',
+      'shadow_S4_skip_reason',
+      'shadow_S4_won',
+      'shadow_S4_pnl_usd',
+      'shadow_S2_p8_side',
+      'shadow_S2_p8_price',
+      'shadow_S2_p8_ev_pct',
+      'shadow_S2_p8_skip_reason',
+      'shadow_S2_p8_won',
+      'shadow_S2_p8_pnl_usd',
+      'shadow_S2_p9_side',
+      'shadow_S2_p9_price',
+      'shadow_S2_p9_ev_pct',
+      'shadow_S2_p9_skip_reason',
+      'shadow_S2_p9_won',
+      'shadow_S2_p9_pnl_usd',
+    ];
+
+    const shadowCols = (s: ShadowBetResult | null | undefined): string[] => [
+      escapeCsvCell(s?.side ?? '', true),
+      escapeCsvCell(s?.price ?? ''),
+      escapeCsvCell(s?.evPct ?? ''),
+      escapeCsvCell(s?.skipReason ?? '', true),
+      escapeCsvCell(s ? (s.won === null ? '' : s.won ? 'WIN' : 'LOSS') : ''),
+      escapeCsvCell(s ? s.pnlUsd : ''),
     ];
 
     const rows = [headers.join(',')];
     for (const e of this.entries) {
       const priceSource =
         e.pickSide === 'Dire' ? e.direBook.source : e.radiantBook.source;
+      const traj = e.draftPriceTrajectory;
       const line = [
         escapeCsvCell(new Date(e.capturedAt).toISOString()),
         escapeCsvCell(e.gameTimeAtCapture),
@@ -2095,6 +2685,12 @@ export class ForwardLedgerWorker {
         escapeCsvCell(e.draftResidualLogit),
         escapeCsvCell(e.marketMidRad),
         escapeCsvCell(e.l2MidRad ?? e.marketMidRad),
+        escapeCsvCell(traj?.pick7MidRad ?? ''),
+        escapeCsvCell(traj?.pick8MidRad ?? ''),
+        escapeCsvCell(traj?.pick9MidRad ?? ''),
+        escapeCsvCell(traj?.pick10MidRad ?? (e.l2MidRad ?? e.marketMidRad)),
+        escapeCsvCell(traj?.drift7to10Cents ?? ''),
+        escapeCsvCell(traj?.draftSeconds7to10 ?? ''),
         escapeCsvCell(e.radiantBook.bestBid ?? ''),
         escapeCsvCell(e.radiantBook.bestAsk),
         escapeCsvCell(e.radiantBook.vwapAsk),
@@ -2125,12 +2721,23 @@ export class ForwardLedgerWorker {
         escapeCsvCell(e.won === null ? '' : e.won ? 'WIN' : 'LOSS'),
         escapeCsvCell(e.pnlUsd),
         escapeCsvCell(e.bankrollAfter),
-        escapeCsvCell(e.settledMatchId ?? ''),
+        escapeCsvCell(isSyntheticMatchIdValue(e.settledMatchId) ? '' : (e.settledMatchId ?? '')),
         escapeCsvCell(e.settlementMethod ?? '', true),
+        ...shadowCols(e.shadowBets?.S1),
+        ...shadowCols(e.shadowBets?.S2),
+        ...shadowCols(e.shadowBets?.S3),
+        ...shadowCols(e.shadowBets?.S4),
+        ...shadowCols(e.shadowPartialS2?.pick8),
+        ...shadowCols(e.shadowPartialS2?.pick9),
       ];
       rows.push(line.join(','));
     }
 
     return rows.join('\n');
+  }
+
+  public async exportPricePathCsv(): Promise<string> {
+    await this.loadFromDisk();
+    return this.pricePathLogger.exportCsv();
   }
 }

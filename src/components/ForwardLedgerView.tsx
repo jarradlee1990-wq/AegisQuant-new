@@ -395,7 +395,7 @@ export function ForwardLedgerView({
                 }
               >
                 {config?.enabled
-                  ? `Recorder Active (${config.pollIntervalSec}s poll)`
+                  ? `Recorder Active (${runtime?.draftPollIntervalSec ?? config.pollIntervalSec}s draft / ${runtime?.idlePollIntervalSec ?? 15}s idle)`
                   : 'Recorder Paused'}
               </span>
               <span aria-hidden="true">·</span>
@@ -466,6 +466,20 @@ export function ForwardLedgerView({
               <Download className="w-3.5 h-3.5" />
               <span>Export CSV</span>
             </a>
+            <a
+              href="/api/price-path/export.csv"
+              download
+              title="Download append-only price-path snapshots (pre-draft, picks 1-10, +0/+30/+60/+120/+300s)"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>
+                Price Path CSV
+                {typeof runtime?.pricePathCount === 'number' && runtime.pricePathCount > 0
+                  ? ` (${runtime.pricePathCount})`
+                  : ''}
+              </span>
+            </a>
           </div>
         </div>
 
@@ -506,7 +520,12 @@ export function ForwardLedgerView({
             </button>
 
             <span className="text-slate-500 hidden sm:inline">
-              Disk ledger: <span className="font-mono text-slate-300">{runtime?.ledgerFilePath}</span>
+              Disk:{' '}
+              <span className="font-mono text-slate-300">{runtime?.ledgerFilePath}</span>
+              {' · '}
+              <span className="font-mono text-slate-300">
+                {runtime?.pricePathFilePath ?? './data/price-path.jsonl'}
+              </span>
             </span>
           </div>
 
@@ -962,6 +981,109 @@ export function ForwardLedgerView({
         );
       })()}
 
+      {/* Separate Shadow-Bet Mode Panel (Frozen S1–S4, $10 flat notional, excluded from bankroll) */}
+      {ledger?.shadowStats && ledger.shadowStats.length > 0 && (
+        <section className="bg-[#111827] border border-slate-800 rounded-lg overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                Shadow-Bet Mode (Frozen S1–S4 · $10 Flat · Excluded from Bankroll)
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Evaluates looser rules alongside every Pick-10 capture (skips mid outside 20–80¢ or spread &gt; 2¢). Never places orders or alters live rules (4% EV, 0.25 Kelly, live β).
+              </p>
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+              Price-path log: <span className="text-slate-200">{runtime?.pricePathCount ?? 0}</span> snapshots
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-[#0E1420] text-slate-400 font-medium">
+                  <th className="py-2 px-4 whitespace-nowrap">Variant</th>
+                  <th className="py-2 px-4 whitespace-nowrap">Probability &amp; Fill Rule</th>
+                  <th className="py-2 px-4 whitespace-nowrap">Threshold</th>
+                  <th className="py-2 px-4 text-right whitespace-nowrap">Bets (W–L)</th>
+                  <th className="py-2 px-4 text-right whitespace-nowrap">Skipped</th>
+                  <th className="py-2 px-4 text-right whitespace-nowrap">Avg EV</th>
+                  <th className="py-2 px-4 text-right whitespace-nowrap">Flat PnL ($10)</th>
+                  <th className="py-2 px-4 text-right whitespace-nowrap">ROI</th>
+                  <th className="py-2 px-4 text-right whitespace-nowrap">t-stat</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80 font-mono tabular-nums">
+                {[
+                  ...ledger.shadowStats,
+                  ...(ledger.shadowPartialStats ?? []).filter((p) => p.totalEvaluated > 0),
+                ].map((sv) => {
+                  const pnlColor =
+                    sv.totalPnlUsd > 0
+                      ? 'text-emerald-400'
+                      : sv.totalPnlUsd < 0
+                      ? 'text-rose-400'
+                      : 'text-slate-300';
+                  const tColor =
+                    sv.tStat === null
+                      ? 'text-slate-500'
+                      : sv.tStat >= 2.0
+                      ? 'text-emerald-400 font-semibold'
+                      : sv.tStat <= -2.0
+                      ? 'text-rose-400'
+                      : 'text-slate-300';
+                  return (
+                    <tr key={sv.id} className="hover:bg-slate-800/30 transition-colors">
+                      <td className="py-2.5 px-4 whitespace-nowrap font-semibold text-slate-100">
+                        {sv.id}
+                      </td>
+                      <td className="py-2.5 px-4 font-sans text-slate-300">
+                        <span>{sv.probabilityRule}</span>
+                        <span className="text-slate-500 mx-1.5">·</span>
+                        <span className="text-slate-400">{sv.priceRule}</span>
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap text-slate-300 font-sans">
+                        {sv.thresholdRule}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap text-slate-200">
+                        {sv.betsWon}–{sv.betsLost}
+                        {sv.betsPending > 0 ? (
+                          <span className="text-slate-500"> ({sv.betsPending} open)</span>
+                        ) : null}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap text-slate-400">
+                        {sv.skippedCount}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap text-slate-300">
+                        {sv.avgEvPct !== null ? `+${sv.avgEvPct.toFixed(1)}%` : '—'}
+                      </td>
+                      <td className={`py-2.5 px-4 text-right whitespace-nowrap ${pnlColor}`}>
+                        {sv.betsSettled > 0 ? formatUsd(sv.totalPnlUsd, true) : '—'}
+                      </td>
+                      <td className={`py-2.5 px-4 text-right whitespace-nowrap ${pnlColor}`}>
+                        {sv.betsSettled > 0
+                          ? `${sv.roiPct >= 0 ? '+' : ''}${sv.roiPct.toFixed(1)}%`
+                          : '—'}
+                      </td>
+                      <td
+                        className={`py-2.5 px-4 text-right whitespace-nowrap ${tColor}`}
+                        title={
+                          sv.stdErrorUsd !== null
+                            ? `Mean ${formatUsd(sv.meanPnlUsd, true)} / SE $${sv.stdErrorUsd.toFixed(2)}`
+                            : 'Requires at least 2 settled shadow bets'
+                        }
+                      >
+                        {sv.tStat !== null ? `${sv.tStat >= 0 ? '+' : ''}${sv.tStat.toFixed(2)}` : '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {/* Captured Pick-10 Forward Ledger Table */}
       <section className="bg-[#111827] border border-slate-800 rounded-lg overflow-hidden">
         <div className="p-4 sm:px-5 border-b border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -1015,7 +1137,7 @@ export function ForwardLedgerView({
             <p className="text-xs text-slate-400 max-w-xl mx-auto leading-relaxed">
               {ledger && ledger.entries.length > 0
                 ? 'Try switching back to All or clearing the search filter.'
-                : 'The headless server worker polls live pro drafts every 15 seconds via Hawk.live. The instant a Polymarket-listed map hits 10/10 drafted heroes before the 2-minute mark, it snapshots the live CLOB L2 orderbook, logs model fair value anchored on L2 midpoints net of Polymarket taker fees, sizes bets dynamically off your bankroll, and settles directly from Polymarket market resolutions.'}
+                : `The headless server worker polls live pro drafts every ${runtime?.draftPollIntervalSec ?? config?.pollIntervalSec ?? 3}s during active drafts (${runtime?.idlePollIntervalSec ?? 15}s idle) via Hawk.live, bypassing the 8s UI cache. It logs full pre-draft, per-pick, and post-pick-10 (+0/+30/+60/+120/+300s) L2 orderbook paths to price-path.jsonl, evaluates frozen shadow variants (S1–S4) alongside live rules, and settles automatically.`}
             </p>
             {(!ledger || ledger.entries.length === 0) && (
               <div className="pt-2">
@@ -1099,6 +1221,17 @@ export function ForwardLedgerView({
                           Δz {entry.draftResidualLogit >= 0 ? '+' : ''}
                           {entry.draftResidualLogit.toFixed(2)} · β={entry.appliedDraftBeta.toFixed(2)}
                         </div>
+                        {entry.draftPriceTrajectory?.drift7to10Cents !== null &&
+                          entry.draftPriceTrajectory?.drift7to10Cents !== undefined && (
+                            <div
+                              className="text-[10px] text-slate-500 mt-0.5"
+                              title={`Radiant Mid: P7 ${formatCents(entry.draftPriceTrajectory.pick7MidRad)} → P8 ${formatCents(entry.draftPriceTrajectory.pick8MidRad)} → P9 ${formatCents(entry.draftPriceTrajectory.pick9MidRad)} → P10 ${formatCents(entry.draftPriceTrajectory.pick10MidRad)}`}
+                            >
+                              Rad P7→10{' '}
+                              {entry.draftPriceTrajectory.drift7to10Cents >= 0 ? '+' : ''}
+                              {entry.draftPriceTrajectory.drift7to10Cents.toFixed(1)}¢
+                            </div>
+                          )}
                       </td>
 
                       <td className="py-3 px-4 text-right whitespace-nowrap font-mono tabular-nums">
@@ -1137,6 +1270,28 @@ export function ForwardLedgerView({
                             </div>
                           </>
                         )}
+                        {entry.shadowBets && (() => {
+                          const active = (['S1', 'S2', 'S3', 'S4'] as const).filter(
+                            (k) => entry.shadowBets![k].side !== 'Pass'
+                          );
+                          return (
+                            <div
+                              className="text-[10px] text-slate-500 mt-0.5"
+                              title={(['S1', 'S2', 'S3', 'S4'] as const)
+                                .map((k) => {
+                                  const b = entry.shadowBets![k];
+                                  return `${k}: ${
+                                    b.side === 'Pass'
+                                      ? `Pass (${b.skipReason ?? 'no_edge'})`
+                                      : `${b.side} @ ${formatCents(b.price)} (${b.evPct !== null ? `+${b.evPct.toFixed(1)}%` : ''})`
+                                  }`;
+                                })
+                                .join(' | ')}
+                            >
+                              Shadow: {active.length > 0 ? active.join(', ') : 'None'}
+                            </div>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-3 px-4 text-right whitespace-nowrap font-mono tabular-nums">

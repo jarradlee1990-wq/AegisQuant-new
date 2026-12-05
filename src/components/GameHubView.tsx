@@ -1369,6 +1369,43 @@ export function GameHubView({
                       </div>
                     </div>
                   </div>
+                  {selectedSavedItem.ledgerEntry.draftPriceTrajectory && (
+                    <div className="pt-1 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-400">
+                      <span>
+                        Polymarket Rad Mid Trajectory (Delayed Feed): P7{' '}
+                        <span className="text-slate-200">
+                          {fmtCents(selectedSavedItem.ledgerEntry.draftPriceTrajectory.pick7MidRad)}
+                        </span>{' '}
+                        → P8{' '}
+                        <span className="text-slate-200">
+                          {fmtCents(selectedSavedItem.ledgerEntry.draftPriceTrajectory.pick8MidRad)}
+                        </span>{' '}
+                        → P9{' '}
+                        <span className="text-slate-200">
+                          {fmtCents(selectedSavedItem.ledgerEntry.draftPriceTrajectory.pick9MidRad)}
+                        </span>{' '}
+                        → P10{' '}
+                        <span className="text-slate-200">
+                          {fmtCents(selectedSavedItem.ledgerEntry.draftPriceTrajectory.pick10MidRad)}
+                        </span>
+                      </span>
+                      {selectedSavedItem.ledgerEntry.draftPriceTrajectory.drift7to10Cents !== null && (
+                        <span className="text-slate-300">
+                          P7→P10 Drift:{' '}
+                          {selectedSavedItem.ledgerEntry.draftPriceTrajectory.drift7to10Cents >= 0
+                            ? '+'
+                            : ''}
+                          {selectedSavedItem.ledgerEntry.draftPriceTrajectory.drift7to10Cents.toFixed(
+                            1
+                          )}
+                          ¢
+                          {selectedSavedItem.ledgerEntry.draftPriceTrajectory.draftSeconds7to10 !==
+                            null &&
+                            ` (${selectedSavedItem.ledgerEntry.draftPriceTrajectory.draftSeconds7to10}s)`}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -61,6 +61,7 @@ export interface ProMatchRecord {
   dire_heroes: number[];
   picks_bans?: PickBan[];
   players: ProMatchPlayer[];
+  isSyntheticId?: boolean;
 }
 
 export interface TeamPlayerInfo {
@@ -471,6 +472,8 @@ export interface LiveOpenDotaMatch {
   league_name?: string;
   best_of?: number;
   series_score?: string;
+  hawk_draft_clock?: number | null;
+  ban_count?: number | null;
 }
 
 export interface SelectedPolymarketOdds {
@@ -528,6 +531,8 @@ export interface ForwardOrderbookSideSnapshot {
   vwapAsk: number;
   levelsUsed: number;
   filledFully?: boolean;
+  lastTradePrice?: number | null;
+  bookTimestamp?: number | null;
   source: 'clob-l2' | 'gamma-bbo' | 'mid-fallback';
 }
 
@@ -538,6 +543,92 @@ export interface ForwardEntryConfigSnapshot {
   takerFeeRate: number;
   feeExponent: number;
   freezeModel: boolean;
+}
+
+export interface DraftPriceTrajectory {
+  pick7MidRad: number | null;
+  pick7At: number | null;
+  pick8MidRad: number | null;
+  pick8At: number | null;
+  pick9MidRad: number | null;
+  pick9At: number | null;
+  pick10MidRad: number;
+  pick10At: number;
+  drift7to10Cents: number | null;
+  drift8to10Cents: number | null;
+  drift9to10Cents: number | null;
+  draftSeconds7to10: number | null;
+}
+
+export interface PricePathSnapshot {
+  ts_iso: string;
+  match_key: string;
+  map_number: number | null;
+  radiant_name: string;
+  dire_name: string;
+  polymarket_market_id: string;
+  snapshot_stage: 'pre_draft' | 'pick' | 'post_pick10';
+  post_pick10_sec: number | null;
+  picked_count: number;
+  ban_count: number | null;
+  rad_heroes: number[];
+  dire_heroes: number[];
+  hawk_draft_clock: number | null;
+  pm_seen_at: string | null;
+  rad_bid: number | null;
+  rad_ask: number | null;
+  dire_bid: number | null;
+  dire_ask: number | null;
+  mid_rad: number | null;
+  rad_depth_1c_usd: number | null;
+  dire_depth_1c_usd: number | null;
+  last_trade_price: number | null;
+  last_trade_ts: number | null;
+  residual_logit_at_pick10: number | null;
+}
+
+export type ShadowVariantId = 'S1' | 'S2' | 'S3' | 'S4';
+
+export interface ShadowBetResult {
+  side: 'Radiant' | 'Dire' | 'Pass';
+  price: number | null;
+  effectiveCost: number | null;
+  modelProb: number | null;
+  evPct: number | null;
+  skipReason: string | null;
+  stakeUsd: number;
+  won: boolean | null;
+  pnlUsd: number;
+}
+
+export type ShadowBetsMap = Record<ShadowVariantId, ShadowBetResult>;
+
+export interface ShadowPartialS2Map {
+  pick8: ShadowBetResult | null;
+  pick9: ShadowBetResult | null;
+}
+
+export interface ShadowVariantStats {
+  id: ShadowVariantId | 'S2_p8' | 'S2_p9';
+  label: string;
+  probabilityRule: string;
+  priceRule: string;
+  thresholdRule: string;
+  totalEvaluated: number;
+  betsPlaced: number;
+  betsPending: number;
+  betsSettled: number;
+  betsWon: number;
+  betsLost: number;
+  skippedCount: number;
+  winRatePct: number;
+  totalStakedUsd: number;
+  totalPnlUsd: number;
+  meanPnlUsd: number;
+  roiPct: number;
+  stdErrorUsd: number | null;
+  tStat: number | null;
+  avgEvPct: number | null;
 }
 
 export interface ForwardLedgerEntry {
@@ -564,6 +655,7 @@ export interface ForwardLedgerEntry {
   marketMidDire: number;
   l2MidRad?: number | null; // Clean L2 orderbook midpoint used as both model anchor & Brier/log-loss benchmark
   l2MidDire?: number | null;
+  draftPriceTrajectory?: DraftPriceTrajectory | null;
   radiantBook: ForwardOrderbookSideSnapshot;
   direBook: ForwardOrderbookSideSnapshot;
   takerFeeRate?: number;
@@ -610,6 +702,8 @@ export interface ForwardLedgerEntry {
   pnlUsd: number;
   bankrollBefore: number;
   bankrollAfter: number;
+  shadowBets?: ShadowBetsMap | null;
+  shadowPartialS2?: ShadowPartialS2Map | null;
 }
 
 export interface ForwardLedgerConfig {
@@ -650,6 +744,11 @@ export interface ForwardWorkerRuntime {
   openDotaRateLimited?: boolean;
   dataSource?: string;
   adminProtected?: boolean;
+  draftPollIntervalSec?: number;
+  idlePollIntervalSec?: number;
+  currentPollIntervalSec?: number;
+  pricePathCount?: number;
+  pricePathFilePath?: string;
 }
 
 export interface ForwardLedgerStats {
@@ -706,6 +805,8 @@ export interface ForwardLedgerResponse {
   equityCurve: ForwardEquityPoint[];
   entries: ForwardLedgerEntry[];
   heroNames: Record<number, string>;
+  shadowStats?: ShadowVariantStats[];
+  shadowPartialStats?: ShadowVariantStats[];
 }
 
 export interface GameBoardHeroMeta {

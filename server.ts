@@ -1455,86 +1455,85 @@ async function startServer() {
     return false;
   };
 
+  type HawkLiveMatchRow = {
+    match_id: string;
+    league_id: number;
+    radiant_team_id: number;
+    dire_team_id: number;
+    radiant_name: string;
+    dire_name: string;
+    radiant_score: number;
+    dire_score: number;
+    radiant_lead: number;
+    game_time: number;
+    spectators: number;
+    average_mmr: number;
+    players: Array<{ account_id: number | null; hero_id: number; team: number; name: string }>;
+    source: 'Hawk.live';
+    map_number?: number;
+    league_name?: string;
+    best_of?: number;
+    series_score?: string;
+    hawk_draft_clock?: number | null;
+    ban_count?: number | null;
+  };
+  let inFlightHawkLive: Promise<HawkLiveMatchRow[]> | null = null;
+  const hawkSeriesDetailCache = new Map<
+    string,
+    {
+      row: HawkLiveMatchRow;
+      fetchedAt: number;
+      signature: string;
+      isMidGamePast5m: boolean;
+    }
+  >();
+
   const fetchHawkLiveMatches = async (
-    forceRefresh: boolean,
+    bypassCache: boolean,
     teamNameToId: Map<string, number>
-  ): Promise<
-    Array<{
-      match_id: string;
-      league_id: number;
-      radiant_team_id: number;
-      dire_team_id: number;
-      radiant_name: string;
-      dire_name: string;
-      radiant_score: number;
-      dire_score: number;
-      radiant_lead: number;
-      game_time: number;
-      spectators: number;
-      average_mmr: number;
-      players: Array<{ account_id: number | null; hero_id: number; team: number; name: string }>;
-      source: 'Hawk.live';
-      map_number?: number;
-      league_name?: string;
-      best_of?: number;
-      series_score?: string;
-    }>
-  > => {
-    const cacheKey = '__hawk_live_matches_v1';
-    if (!forceRefresh) {
-      const cached = getCached<
-        Array<{
-          match_id: string;
-          league_id: number;
-          radiant_team_id: number;
-          dire_team_id: number;
-          radiant_name: string;
-          dire_name: string;
-          radiant_score: number;
-          dire_score: number;
-          radiant_lead: number;
-          game_time: number;
-          spectators: number;
-          average_mmr: number;
-          players: Array<{ account_id: number | null; hero_id: number; team: number; name: string }>;
-          source: 'Hawk.live';
-          map_number?: number;
-          league_name?: string;
-          best_of?: number;
-          series_score?: string;
-        }>
-      >(cacheKey);
+  ): Promise<HawkLiveMatchRow[]> => {
+    const cacheKey = '__hawk_live_matches_v3';
+    if (!bypassCache) {
+      const cached = getCached<HawkLiveMatchRow[]>(cacheKey);
       if (cached) return cached;
     }
+    if (inFlightHawkLive) return inFlightHawkLive;
 
-    const resolveId = (name: string): number => {
-      const exact = teamNameToId.get(name.trim().toLowerCase());
-      if (exact) return exact;
-      for (const alias of expandTeamAliasesServer(name)) {
-        const hit = teamNameToId.get(alias);
-        if (hit) return hit;
-      }
-      return 0;
-    };
+    const runFetch = async (): Promise<HawkLiveMatchRow[]> => {
+      const resolveId = (name: string): number => {
+        const exact = teamNameToId.get(name.trim().toLowerCase());
+        if (exact) return exact;
+        for (const alias of expandTeamAliasesServer(name)) {
+          const hit = teamNameToId.get(alias);
+          if (hit) return hit;
+        }
+        return 0;
+      };
 
-    try {
-      const homeRes = await fetch('https://hawk.live/', {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          Accept: 'text/html,application/xhtml+xml',
-        },
-        signal: AbortSignal.timeout(7000),
-      });
-      if (!homeRes.ok) return [];
-      const homeHtml = await homeRes.text();
-      const homeProps = parseHawkInertiaPage(homeHtml);
-      const seriesList = Array.isArray(homeProps?.seriesList)
-        ? (homeProps!.seriesList as Array<Record<string, unknown>>)
-        : [];
-      if (seriesList.length === 0) {
-        setCached(cacheKey, [], 8 * 1000);
-        return [];
-      }
+      try {
+        const homeRes = await fetch('https://hawk.live/', {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!homeRes.ok) return [];
+        const homeHtml = await homeRes.text();
+        const homeProps = parseHawkInertiaPage(homeHtml);
+        const seriesList = Array.isArray(homeProps?.seriesList)
+          ? (homeProps!.seriesList as Array<Record<string, unknown>>)
+          : [];
+        if (seriesList.length === 0) {
+          setCached(cacheKey, [], 8 * 1000);
+          return [];
+        }
+
+        const nowMs = Date.now();
+        // Prune stale per-series detail entries older than 30m
+        for (const [k, v] of hawkSeriesDetailCache.entries()) {
+          if (nowMs - v.fetchedAt > 30 * 60 * 1000) hawkSeriesDetailCache.delete(k);
+        }
 
       const detailResults = await Promise.all(
         seriesList.slice(0, 10).map(async (s) => {
@@ -1542,6 +1541,21 @@ async function startServer() {
           const champSlug = String(champ?.slug || '');
           const seriesSlug = String(s.slug || '');
           if (!champSlug || !seriesSlug) return null;
+
+          const seriesCacheKey = `${champSlug}/${seriesSlug}`;
+          const signature = `${String(s.currentMatchNumber ?? '')}:${Number(s.team1Score) || 0}-${Number(s.team2Score) || 0}`;
+          const cachedSeries = hawkSeriesDetailCache.get(seriesCacheKey);
+          // Cost guardrail: only re-fetch Hawk detail pages at high frequency for series in a draft
+          // or under 5 minutes into gameplay; cache >5m mid-game series for 30s unless map/score changes.
+          if (
+            cachedSeries &&
+            cachedSeries.isMidGamePast5m &&
+            cachedSeries.signature === signature &&
+            nowMs - cachedSeries.fetchedAt < 30 * 1000
+          ) {
+            return cachedSeries.row;
+          }
+
           try {
             const pageRes = await fetch(
               `https://hawk.live/dota-2/matches/${encodeURIComponent(champSlug)}/${encodeURIComponent(seriesSlug)}`,
@@ -1649,7 +1663,15 @@ async function startServer() {
                 ? rawLastTime
                 : 0;
 
-            return {
+            const banCount = Array.isArray(activeMap?.bans)
+              ? (activeMap!.bans as unknown[]).length
+              : null;
+            const hawkDraftClock =
+              lastState && Number.isFinite(Number(lastState.gameTime))
+                ? Number(lastState.gameTime)
+                : null;
+
+            const row: HawkLiveMatchRow = {
               match_id: activeMap ? `hawk-${String(activeMap.id)}` : `hawk-s${String(spd.id)}-g${mapNumber}`,
               league_id: Number((spd.championship as Record<string, unknown> | undefined)?.id) || 0,
               radiant_team_id: resolveId(radiantName),
@@ -1668,19 +1690,37 @@ async function startServer() {
               league_name: leagueName || undefined,
               best_of: bestOf,
               series_score: `${t1Score}-${t2Score}`,
+              hawk_draft_clock: hawkDraftClock,
+              ban_count: banCount,
             };
+
+            hawkSeriesDetailCache.set(seriesCacheKey, {
+              row,
+              fetchedAt: nowMs,
+              signature,
+              isMidGamePast5m: pickedHeroCount === 10 && gameTime > 360,
+            });
+
+            return row;
           } catch {
             return null;
           }
         })
       );
 
-      const cleaned = detailResults.filter((x): x is NonNullable<typeof x> => x !== null);
-      setCached(cacheKey, cleaned, 8 * 1000);
-      return cleaned;
-    } catch {
-      return [];
-    }
+        const cleaned = detailResults.filter((x): x is NonNullable<typeof x> => x !== null);
+        // Keep 8-second cache for UI reads; worker scans pass bypassCache=true
+        setCached(cacheKey, cleaned, 8 * 1000);
+        return cleaned;
+      } catch {
+        return [];
+      }
+    };
+
+    inFlightHawkLive = runFetch().finally(() => {
+      inFlightHawkLive = null;
+    });
+    return inFlightHawkLive;
   };
 
   // Backup Hero Metadata source via jsDelivr odota/dotaconstants CDN (0 OpenDota quota!)
@@ -1883,6 +1923,7 @@ async function startServer() {
                 radiant_heroes: radHeroes,
                 dire_heroes: direHeroes,
                 players,
+                isSyntheticId: true,
               });
             }
             return records;
@@ -2130,7 +2171,7 @@ async function startServer() {
   app.get('/api/version', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      version: 'v2.5.0',
+      version: 'v2.7.0',
       openDotaQuota: getOpenDotaQuotaStatus(),
       backupStatsEngine: 'Hawk.live + Seed Cache + DotaConstants',
     });
@@ -3006,15 +3047,15 @@ async function startServer() {
       );
       const quota = getOpenDotaQuotaStatus();
       if (quota.rateLimited) {
-        const merged = [...hawkCompleted, ...(disk?.matches ?? [])];
+        const merged = [...(disk?.matches ?? []), ...hawkCompleted];
         return merged.slice(0, limit);
       }
       try {
         const proPlayerNames = await fetchProPlayerMap();
         const odMatches = await fetchTrainingMatches(limit, proPlayerNames, forceRefresh);
-        return [...hawkCompleted, ...odMatches].slice(0, limit);
+        return [...odMatches, ...hawkCompleted].slice(0, limit);
       } catch {
-        return [...hawkCompleted, ...(disk?.matches ?? [])].slice(0, limit);
+        return [...(disk?.matches ?? []), ...hawkCompleted].slice(0, limit);
       }
     },
     fetchMatchById: lookupOpenDotaMatchById,
@@ -3117,6 +3158,23 @@ async function startServer() {
     } catch (err) {
       console.error('Forward CSV export error:', err instanceof Error ? err.message : err);
       res.status(500).json({ error: 'Unable to export forward-test CSV.' });
+    }
+  });
+
+  app.get('/api/price-path/export.csv', async (_req: Request, res: Response) => {
+    try {
+      const csv = await forwardWorker.exportPricePathCsv();
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="aegis-price-path-${dateStamp}.csv"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(csv);
+    } catch (err) {
+      console.error('Price-path CSV export error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Unable to export price-path CSV.' });
     }
   });
 
